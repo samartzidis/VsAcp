@@ -7,7 +7,14 @@ namespace VsAcp.Core.Tests;
 /// <summary>Checkpoint + "Revert to here" end to end: agent edits files, user reverts, conversation is rebuilt.</summary>
 public class RevertFlowTests
 {
-    private static object Scenario() => new { turns = Turns() };
+    // An agent that forks its session at a message, as claude-agent-acp does: it advertises session/fork, names itself
+    // claude-agent-acp, and every reply carries the agent's message id.
+    private static object Scenario() => new { agentCapabilities = CanFork(), agentName = AgentPresets.ClaudeCodeAgentName, turns = Turns() };
+
+    private static object CanFork() => new { loadSession = false, sessionCapabilities = new { fork = new { }, close = new { } } };
+
+    // Without fork: such an agent can only be reverted to the first message, which keeps nothing.
+    private static object NoFork() => new { loadSession = false };
 
     private static object[] Turns() => new object[]
     {
@@ -17,7 +24,7 @@ public class RevertFlowTests
             steps = new object[]
             {
                 new { write = new { path = "a.txt", content = "one" } },
-                new { say = "wrote one" }
+                new { say = "wrote one", messageId = "m-one" }
             }
         },
         new
@@ -27,10 +34,10 @@ public class RevertFlowTests
             {
                 new { write = new { path = "a.txt", content = "two" } },
                 new { write = new { path = "new.txt", content = "created by two" } },
-                new { say = "wrote two" }
+                new { say = "wrote two", messageId = "m-two" }
             }
         },
-        new { steps = new object[] { new { say = "ok" } } }
+        new { steps = new object[] { new { say = "ok", messageId = "m-ok" } } }
     };
 
     [Fact]
@@ -185,62 +192,99 @@ public class RevertFlowTests
         Assert.Equal(new[] { h.PathOf("a.txt") }, Assert.Single(persisted, p => p.ItemType == "ToolStep").ChangedFiles);
     }
 
-    [Fact]
-    public async Task After_a_revert_the_first_send_carries_the_prior_conversation_once()
-    {
-        using var h = await ChatHarness.CreateAsync(Scenario());
+    private static string? ForkPointOf(System.Text.Json.Nodes.JsonObject forkRequest) =>
+        (string?)forkRequest["_meta"]?["jetbrains"]?["air"]?["fork"]?["messageId"];
 
+    // Everything a refused revert must leave alone, so the test can check nothing changed.
+    private static async Task<(string File, int Persisted, string? AgentSession)> StateOf(ChatHarness h) =>
+        (h.ReadFile("a.txt"), (await h.PersistedAsync()).Count, (await h.IndexEntryAsync()).AcpSessionId);
+
+    // A turn that ends on a tool step: "on it", then a tool call, and no reply after it (stopped there, or the agent
+    // ended the turn without one). completeTool false: the agent never finished the call either.
+    private static object EndsOnAToolStep(bool completeTool) => new
+    {
+        agentCapabilities = CanFork(),
+        agentName = AgentPresets.ClaudeCodeAgentName,
+        turns = new object[]
+        {
+            new { when = "one", steps = new object[]
+            {
+                new { say = "on it", messageId = "m-one" },
+                new { update = new { sessionUpdate = "tool_call", toolCallId = "w", title = "Write a.txt", kind = "edit", status = "pending" } },
+                new { write = new { path = "a.txt", content = "one" } },
+                completeTool
+                    ? new { update = (object)new { sessionUpdate = "tool_call_update", toolCallId = "w", status = "completed" } }
+                    : new { update = (object)new { sessionUpdate = "usage_update", used = 1, size = 100 } }
+            } },
+            new { steps = new object[] { new { say = "ok", messageId = "m-ok" } } }
+        }
+    };
+
+    [Fact]
+    public async Task A_revert_after_a_turn_that_did_not_end_on_a_reply_is_refused_and_changes_nothing()
+    {
+        // The agent's session cannot be cut there, so no Revert is offered (a fork at "on it" could cut its tool call
+        // from the result).
+        using var h = await ChatHarness.CreateAsync(EndsOnAToolStep(completeTool: true));
         await h.SendAsync("one");
         await h.SendAsync("two");
-        await h.RevertToUserMessageAsync(1);
+        var before = await StateOf(h);
 
-        await h.SendAsync("three");
-        await h.SendAsync("four");
+        var refused = await Assert.ThrowsAsync<ForkFailedException>(() => h.RevertToUserMessageAsync(1));
 
-        var prompts = h.PromptTexts();
-        Assert.Equal(4, prompts.Count);
-        Assert.DoesNotContain("<prior_conversation_context>", prompts[0]);
-        Assert.DoesNotContain("<prior_conversation_context>", prompts[1]);
-        Assert.Contains("<prior_conversation_context>", prompts[2]);
-        Assert.Contains("wrote one", prompts[2]);
-        Assert.DoesNotContain("wrote two", prompts[2]);
-        Assert.EndsWith("three", prompts[2]);
-        Assert.DoesNotContain("<prior_conversation_context>", prompts[3]);
+        Assert.Contains("cannot be cut", refused.Message);
+        Assert.Empty(h.Received("session/fork"));
+        Assert.Equal(before, await StateOf(h));
+        Assert.Contains(h.Messages, m => m.Content.Contains("Not reverted") && m.Content.Contains("Nothing was changed"));
+    }
 
-        // The revert drops the agent's session (this agent cannot fork it); the next send starts a fresh one.
-        Assert.Equal(2, h.Received("session/new").Count);
+    [Fact]
+    public async Task A_tool_step_the_agent_never_finished_also_blocks_the_cut()
+    {
+        // A step is persisted when it completes; one the agent never finished used to be missing from the store, so
+        // the revert saw the turn end on "on it" and forked there.
+        using var h = await ChatHarness.CreateAsync(EndsOnAToolStep(completeTool: false));
+        await h.SendAsync("one");
+        await h.SendAsync("two");
+
+        await Assert.ThrowsAsync<ForkFailedException>(() => h.RevertToUserMessageAsync(1));
+
         Assert.Empty(h.Received("session/fork"));
     }
 
     [Fact]
-    public async Task Stopping_the_first_send_while_the_agent_starts_keeps_the_prior_conversation()
+    public async Task A_tool_step_the_agent_never_finished_is_closed_with_the_turn_and_saved()
     {
-        // 2026-10-25 in VS: after a revert the first message waited ~14 s for a cold agent start, Stop was pressed,
-        // and the next message reached the agent without the conversation ("it reset the session"). The wait is
-        // now only session/new on the running agent, but a Stop during it must still keep the context.
-        using var h = await ChatHarness.CreateAsync(new
-        {
-            answerDelayMs = new Dictionary<string, int> { ["session/new"] = 1500 },
-            turns = Turns()
-        });
+        using var h = await ChatHarness.CreateAsync(EndsOnAToolStep(completeTool: false));
+        await h.SendAsync("one");
+
+        var step = Assert.Single(h.Messages, m => m.Type == ChatItemType.ToolStep);
+        Assert.Equal(OutputItemStatus.Warning, step.Status);
+        Assert.False(step.IsStreaming);
+        var saved = Assert.Single(await h.PersistedAsync(), p => p.ItemType == nameof(ChatItemType.ToolStep));
+        Assert.Equal("Write a.txt", saved.Title);
+        Assert.Equal(nameof(OutputItemStatus.Warning), saved.StatusText);
+        // Its outcome is unknown: the file it wrote is not claimed as the agent's (the scan lists it instead).
+        Assert.Empty(saved.ChangedFiles!);
+    }
+
+    [Theory]
+    [InlineData(false, null)]          // Cursor: no session/fork at all
+    [InlineData(true, "fake-agent")]   // advertises fork, but nothing says it reads the fork point
+    public async Task An_agent_that_cannot_fork_at_a_message_is_only_reverted_to_the_first_message(bool advertisesFork, string? agentName)
+    {
+        using var h = await ChatHarness.CreateAsync(new { agentCapabilities = advertisesFork ? CanFork() : NoFork(), agentName, turns = Turns() });
+        h.WriteFile("a.txt", "orig");
         await h.SendAsync("one");
         await h.SendAsync("two");
-        await h.RevertToUserMessageAsync(1);
 
-        using (var turn = new CancellationTokenSource())
-        {
-            var sending = h.SendAsync("three", turn.Token);
-            await h.WaitUntilAsync(() => h.Received("session/new").Count == 2, "the new agent to receive session/new");
-            h.Stop(turn);
-            Assert.Equal(TurnResult.Cancelled, await sending);
-        }
-        await h.SendAsync("four");
+        await Assert.ThrowsAsync<ForkFailedException>(() => h.RevertToUserMessageAsync(1));
+        Assert.Empty(h.Received("session/fork"));
+        Assert.Equal("two", h.ReadFile("a.txt"));
 
-        var prompts = h.PromptTexts();
-        Assert.Equal(3, prompts.Count);
-        Assert.Contains("<prior_conversation_context>", prompts[2]);
-        Assert.Contains("wrote one", prompts[2]);
-        Assert.EndsWith("four", prompts[2]);
+        await h.RevertToUserMessageAsync(0);
+        Assert.Equal("orig", h.ReadFile("a.txt"));
+        Assert.Empty(h.Messages);
     }
 
     [Fact]
@@ -300,7 +344,7 @@ public class RevertFlowTests
         Assert.Equal(shown, h.Messages.Count);
         await h.SendAsync("three");
         Assert.Single(h.Received("session/new"));
-        Assert.DoesNotContain("<prior_conversation_context>", h.PromptTexts().Last());
+        Assert.Empty(h.Received("session/fork"));
     }
 
     // ---- the agent process survives a revert ----
@@ -311,10 +355,10 @@ public class RevertFlowTests
     public async Task After_a_revert_the_next_send_opens_a_new_session_on_the_same_agent()
     {
         // A revert used to kill the agent, so the next message paid a cold start (6-15 s with npx).
-        using var h = await ChatHarness.CreateAsync(Scenario());
+        using var h = await ChatHarness.CreateAsync(new { agentCapabilities = NoFork(), turns = Turns() });
         await h.SendAsync("one");
         await h.SendAsync("two");
-        await h.RevertToUserMessageAsync(1);
+        await h.RevertToUserMessageAsync(0);
 
         await h.SendAsync("three");
 
@@ -322,8 +366,7 @@ public class RevertFlowTests
         Assert.Single(h.Received("initialize"));
         Assert.Equal(2, h.Received("session/new").Count);
         Assert.Equal("fake-session-2", (string?)h.Received("session/prompt").Last()["sessionId"]);
-        Assert.Contains("wrote one", h.PromptTexts().Last());
-        Assert.EndsWith("three", h.PromptTexts().Last());
+        Assert.Equal("three", h.PromptTexts().Last());
     }
 
     [Theory]
@@ -362,7 +405,7 @@ public class RevertFlowTests
         });
         await h.SendAsync("one");
         await h.SendAsync("two");
-        await h.RevertToUserMessageAsync(1);
+        await h.RevertToUserMessageAsync(0);
         await h.WaitUntilAsync(() => h.AgentLog().Any(e => (string?)e["dir"] == "out" && e.ToJsonString().Contains("STALE TITLE")),
             "the agent to send its late updates");
 
@@ -385,7 +428,7 @@ public class RevertFlowTests
             o => o.NewSessionOnRunningAgentTimeout = TimeSpan.FromMilliseconds(300));
         await h.SendAsync("one");
         await h.SendAsync("two");
-        await h.RevertToUserMessageAsync(1);
+        await h.RevertToUserMessageAsync(0);
 
         var result = await h.SendWithinAsync("three");
 
@@ -393,95 +436,30 @@ public class RevertFlowTests
         var pids = h.AgentProcessIds();
         Assert.Equal(2, pids.Count);
         Assert.False(ChatHarness.IsRunning(pids[0]));
-        Assert.Contains("wrote one", h.PromptTexts().Last());
-        Assert.EndsWith("three", h.PromptTexts().Last());
+        Assert.Equal("three", h.PromptTexts().Last());
     }
 
     [Fact]
-    public async Task Notices_and_compactions_are_left_out_of_the_prior_conversation_context()
-    {
-        using var h = await ChatHarness.CreateAsync(new
-        {
-            turns = new object[]
-            {
-                new
-                {
-                    when = "first",
-                    steps = new object[]
-                    {
-                        new { update = new { sessionUpdate = "notice", severity = "info", title = "NOTICE-MARKER" } },
-                        new { update = new { sessionUpdate = "compaction_update", compactionId = "c1", status = "in_progress" } },
-                        new { update = new { sessionUpdate = "compaction_summary_chunk", compactionId = "c1", content = new { type = "text", text = "SUMMARY-MARKER" } } },
-                        new { update = new { sessionUpdate = "compaction_update", compactionId = "c1", status = "completed" } },
-                        new { say = "first answer" }
-                    }
-                },
-                new { steps = new object[] { new { say = "ok" } } }
-            }
-        });
-
-        await h.SendAsync("first");
-        await h.SendAsync("second");
-        await h.RevertToUserMessageAsync(1);
-        await h.SendAsync("third");
-
-        var prefixed = h.PromptTexts().Last();
-        Assert.Contains("<prior_conversation_context>", prefixed);
-        Assert.Contains("first answer", prefixed);
-        Assert.DoesNotContain("NOTICE-MARKER", prefixed);
-        Assert.DoesNotContain("SUMMARY-MARKER", prefixed);
-
-        // ...but the compaction itself is still part of the persisted transcript.
-        Assert.Contains(await h.PersistedAsync(), p => p.ItemType == "Compaction");
-    }
-
-    [Fact]
-    public async Task Reverting_to_the_first_message_sends_no_prefix()
+    public async Task Reverting_to_the_first_message_starts_a_new_agent_session_without_a_fork()
     {
         using var h = await ChatHarness.CreateAsync(Scenario());
 
         await h.SendAsync("one");
         await h.RevertToUserMessageAsync(0);
+        Assert.Null((await h.IndexEntryAsync()).AcpSessionId);
         await h.SendAsync("again");
 
-        Assert.DoesNotContain("<prior_conversation_context>", h.PromptTexts().Last());
+        Assert.Empty(h.Received("session/fork"));
+        Assert.Equal(2, h.Received("session/new").Count);
+        Assert.Equal("again", h.PromptTexts().Last());
     }
 
-    // ---- an agent that can fork its session keeps the real conversation ----
-
-    private static object CanFork() => new { loadSession = false, sessionCapabilities = new { fork = new { }, close = new { } } };
-
-    // Like claude-agent-acp, every reply carries the agent's message id.
-    private static object[] ForkTurns() => new object[]
-    {
-        new
-        {
-            when = "one",
-            steps = new object[]
-            {
-                new { write = new { path = "a.txt", content = "one" } },
-                new { say = "wrote one", messageId = "m-one" }
-            }
-        },
-        new
-        {
-            when = "two",
-            steps = new object[]
-            {
-                new { write = new { path = "a.txt", content = "two" } },
-                new { say = "wrote two", messageId = "m-two" }
-            }
-        },
-        new { steps = new object[] { new { say = "ok", messageId = "m-ok" } } }
-    };
-
-    private static string? ForkPointOf(System.Text.Json.Nodes.JsonObject forkRequest) =>
-        (string?)forkRequest["_meta"]?["jetbrains"]?["air"]?["fork"]?["messageId"];
+    // ---- the agent's session is forked at the last kept reply ----
 
     [Fact]
     public async Task A_revert_forks_the_agent_session_at_the_last_kept_reply_when_the_agent_can()
     {
-        using var h = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), turns = ForkTurns() });
+        using var h = await ChatHarness.CreateAsync(Scenario());
         h.WriteFile("a.txt", "orig");
         await h.SendAsync("one");
         await h.SendAsync("two");
@@ -509,7 +487,7 @@ public class RevertFlowTests
     public async Task A_forked_session_is_forked_again_by_the_next_revert()
     {
         // The copy keeps the agent's message ids, so a revert in it finds its fork point there.
-        using var h = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), turns = ForkTurns() });
+        using var h = await ChatHarness.CreateAsync(Scenario());
         await h.SendAsync("one");
         await h.SendAsync("two");
         await h.RevertToUserMessageAsync(1);
@@ -523,62 +501,101 @@ public class RevertFlowTests
         Assert.Equal("fake-session-2", (string?)forks[1]["sessionId"]);
         Assert.Equal("m-one", ForkPointOf(forks[1]));
         Assert.Equal("fake-session-3", (string?)h.Received("session/prompt").Last()["sessionId"]);
-        Assert.DoesNotContain(h.PromptTexts(), p => p.Contains("<prior_conversation_context>"));
+        Assert.Equal("three", h.PromptTexts().Last());
     }
 
     [Fact]
-    public async Task A_fork_the_agent_refuses_falls_back_to_the_prior_conversation_context()
+    public async Task A_fork_the_agent_refuses_cancels_the_revert_and_changes_nothing()
     {
-        using var h = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), failFork = true, turns = ForkTurns() });
+        using var h = await ChatHarness.CreateAsync(new
+        {
+            agentCapabilities = CanFork(), agentName = AgentPresets.ClaudeCodeAgentName, failFork = true, turns = Turns()
+        });
         await h.SendAsync("one");
         await h.SendAsync("two");
+        var before = await StateOf(h);
 
-        await h.RevertToUserMessageAsync(1);
+        var refused = await Assert.ThrowsAsync<ForkFailedException>(() => h.RevertToUserMessageAsync(1));
 
+        Assert.Contains("Fork failed", refused.Message);
         Assert.Single(h.Received("session/fork"));
-        Assert.Null((await h.IndexEntryAsync()).AcpSessionId);
+        Assert.Equal(before, await StateOf(h));
+        Assert.Equal("fake-session-1", before.AgentSession);
+        Assert.Contains(h.Messages, m => m.Content.Contains("Not reverted") && m.Content.Contains("Fork failed"));
 
+        // The chat goes on in its own agent session.
         await h.SendAsync("three");
-
-        Assert.Equal("fake-session-2", (string?)h.Received("session/prompt").Last()["sessionId"]);
-        Assert.Contains("<prior_conversation_context>", h.PromptTexts().Last());
-        Assert.Contains("wrote one", h.PromptTexts().Last());
-        Assert.EndsWith("three", h.PromptTexts().Last());
+        Assert.Equal("fake-session-1", (string?)h.Received("session/prompt").Last()["sessionId"]);
     }
 
     [Fact]
-    public async Task A_fork_that_does_not_answer_in_time_falls_back_to_the_prior_conversation_context()
+    public async Task A_fork_that_does_not_answer_in_time_cancels_the_revert()
     {
         using var h = await ChatHarness.CreateAsync(new
             {
                 agentCapabilities = CanFork(),
+                agentName = AgentPresets.ClaudeCodeAgentName,
                 answerDelayMs = new Dictionary<string, int> { ["session/fork"] = 1500 },
-                turns = ForkTurns()
+                turns = Turns()
             },
             o => o.NewSessionOnRunningAgentTimeout = TimeSpan.FromMilliseconds(300));
         await h.SendAsync("one");
         await h.SendAsync("two");
 
-        await h.RevertToUserMessageAsync(1);
-        var result = await h.SendWithinAsync("three");
+        var refused = await Assert.ThrowsAsync<ForkFailedException>(() => h.RevertToUserMessageAsync(1));
 
-        Assert.Equal(TurnResult.Completed, result);
-        Assert.Contains("<prior_conversation_context>", h.PromptTexts().Last());
-        Assert.Contains("wrote one", h.PromptTexts().Last());
+        Assert.Contains("did not fork its session within", refused.Message);
+        Assert.Equal("two", h.ReadFile("a.txt"));
+        Assert.Equal("fake-session-1", (await h.IndexEntryAsync()).AcpSessionId);
     }
 
     [Fact]
-    public async Task A_kept_turn_without_a_reply_id_is_not_forked()
+    public async Task A_revert_after_the_agent_was_killed_starts_it_loads_the_session_and_forks()
     {
-        using var h = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), turns = Turns() });
+        // Stop kills an agent that ignores it (ADR-038); the next revert must not find "no agent" and give up.
+        using var h = await ChatHarness.CreateAsync(new
+        {
+            agentCapabilities = new { loadSession = true, sessionCapabilities = new { fork = new { }, close = new { } } },
+            agentName = AgentPresets.ClaudeCodeAgentName,
+            // What the reloaded session holds (a real agent replays its stored history).
+            replayOnLoad = new object[]
+            {
+                new { sessionUpdate = "agent_message_chunk", messageId = "m-one", content = new { type = "text", text = "wrote one" } },
+                new { sessionUpdate = "agent_message_chunk", messageId = "m-two", content = new { type = "text", text = "wrote two" } }
+            },
+            turns = Turns()
+        });
+        h.WriteFile("a.txt", "orig");
+        await h.SendAsync("one");
+        await h.SendAsync("two");
+        var first = Assert.Single(h.AgentProcessIds());
+        ChatHarness.Kill(first);
+        await h.WaitUntilAsync(() => !ChatHarness.IsRunning(first), "the agent to exit");
+
+        await h.RevertToUserMessageAsync(1);
+
+        Assert.Equal(2, h.AgentProcessIds().Count);
+        Assert.Equal("fake-session-1", (string?)Assert.Single(h.Received("session/load"))["sessionId"]);
+        Assert.Equal("m-one", ForkPointOf(Assert.Single(h.Received("session/fork"))));
+        Assert.Equal("one", h.ReadFile("a.txt"));
+        Assert.Equal(new[] { "one", "wrote one" }, h.Messages.Select(m => m.Content).ToArray());
+    }
+
+    [Fact]
+    public async Task A_kept_reply_without_an_agent_message_id_cannot_be_forked_at()
+    {
+        using var h = await ChatHarness.CreateAsync(new
+        {
+            agentCapabilities = CanFork(),
+            agentName = AgentPresets.ClaudeCodeAgentName,
+            turns = new object[] { new { steps = new object[] { new { say = "no id" } } } }
+        });
         await h.SendAsync("one");
         await h.SendAsync("two");
 
-        await h.RevertToUserMessageAsync(1);
-        await h.SendAsync("three");
+        await Assert.ThrowsAsync<ForkFailedException>(() => h.RevertToUserMessageAsync(1));
 
         Assert.Empty(h.Received("session/fork"));
-        Assert.Contains("wrote one", h.PromptTexts().Last());
     }
 
     [Theory]

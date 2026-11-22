@@ -93,9 +93,34 @@ public sealed class SessionUpdateAdapter
     {
         CompleteThinkingItem();
         CompleteMessageItem();
+        CompleteUnfinishedToolCalls();
 
         // Last look at what the turn did to the workspace (catches whatever no tool call reported).
         _diffNotifier.RequestScan();
+    }
+
+    // A tool call the agent never finished (the turn was stopped, or the agent ended it without a final update) is
+    // closed with the turn: a step is persisted only when it completes, and without it the saved chat would end the
+    // turn on the reply before the call, a point where the agent session cannot be cut (CutPoints). Its outcome is
+    // unknown, so it is a warning and, like a failed call, claims only the files a shell command reported; anything it
+    // wrote still shows up in the end-of-turn scan.
+    void CompleteUnfinishedToolCalls()
+    {
+        foreach (var toolCallId in _knownToolCalls.Where(id => !_finishedToolCalls.Contains(id)).ToList())
+        {
+            _finishedToolCalls.Add(toolCallId);
+            _logger.LogInformation("Tool call {ToolCallId} did not finish before the turn ended; closing it", toolCallId);
+            // No new title: the one already resolved for the call.
+            var title = _accumulator.ResolveUpdateTitle(toolCallId, null, null, null, null, null);
+            _outputListener.OnStepCompleted(new OutputItem
+            {
+                Id = toolCallId,
+                ToolName = title,
+                Title = title,
+                Status = OutputItemStatus.Warning,
+                ChangedFiles = _changedFiles.Of(toolCallId, succeeded: false)
+            });
+        }
     }
 
     void CompleteThinkingItem()
@@ -545,7 +570,8 @@ public sealed class SessionUpdateAdapter
             }
         }
 
-        var terminal = update.Status != CompactionStatus.InProgress;
+        // A status this schema version does not know (Unknown) is not taken as the end: a known one still can be.
+        var terminal = update.Status is CompactionStatus.Completed or CompactionStatus.Failed or CompactionStatus.Cancelled;
         var item = BuildCompactionItem(state, update.Status, update.Error);
 
         if (created)

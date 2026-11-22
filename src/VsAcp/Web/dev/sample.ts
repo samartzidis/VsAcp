@@ -17,6 +17,7 @@ export function msg(over: Partial<ChatMessage> & Pick<ChatMessage, 'id' | 'type'
     folderNames: null,
     selections: null,
     checkpointId: null,
+    rewind: 'fork',
     ...over,
   };
 }

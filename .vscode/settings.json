@@ -2,6 +2,6 @@
     "dotnet.defaultSolution": "VsAcp.slnx",
     "diffEditor.renderSideBySide": false,
     "diffEditor.codeLens": true,
-    "vsacp.vsEdition": "Professional"
-    //"vsacp.vsEdition": "Enterprise"
+    //"vsacp.vsEdition": "Professional"
+    "vsacp.vsEdition": "Enterprise"
 }

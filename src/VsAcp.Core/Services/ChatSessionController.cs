@@ -404,7 +404,17 @@ public sealed class ChatSessionController : IDisposable
         await FlushAsync();
 
         var coordinator = new RevertCoordinator(_checkpointService, _chatService);
-        var reverted = await coordinator.RevertAsync(checkpointId, Store, SessionId, includeOther);
+        PersistedMessage? reverted;
+        try
+        {
+            reverted = await coordinator.RevertAsync(checkpointId, Store, SessionId, includeOther);
+        }
+        catch (ForkFailedException ex)
+        {
+            // Refused before anything changed: the agent could not be given the conversation up to there.
+            AddNotice(_nextId("revert-failed"), $"**Not reverted:** {ex.Message} Nothing was changed.");
+            throw;
+        }
 
         _queue.Post(_session.Clear);
         await RestoreAsync();
@@ -444,17 +454,13 @@ public sealed class ChatSessionController : IDisposable
     }
 
     /// <summary>
-    /// In the new chat of a fork: gives its agent, with the first message, what it does not have yet. A forked agent
-    /// session already holds the conversation, so only a note that the files were not rolled back; otherwise the
-    /// copied conversation as text.
+    /// In the new chat of a fork: the forked agent session already holds the conversation, so its agent is only told,
+    /// with the first message, that the files were not rolled back. A fork that kept nothing needs no note.
     /// </summary>
     public Task PrimeForkedChatAsync(ForkResult fork)
     {
-        if (_chatService is null) return Task.CompletedTask;
-        if (!fork.AgentForked)
-            return _chatService.InitializeWithContextAsync(fork.Messages, PriorContextOrigin.Fork);
-
-        _chatService.PrimeForkNote();
+        if (fork.AgentForked)
+            _chatService?.PrimeForkNote();
         return Task.CompletedTask;
     }
 

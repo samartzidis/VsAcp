@@ -28,7 +28,7 @@ Interfaces and data types the VS extension depends on:
 
 | Type | Purpose |
 |---|---|
-| `IChatService` | Send prompts to the agent and stream text back; session title, cancel, usage/cost, config options, modes, available commands, and priming a "prior conversation context" prefix after a revert |
+| `IChatService` | Send prompts to the agent and stream text back; session title, cancel, usage/cost, config options, modes, available commands, and forking the agent session at a message (`CanForkAtMessage`, `ForkSessionAsync`) |
 | `IAcpSessionLifecycle` | ACP-specific session continuation: serialize/restore the agent session id, eager `LoadSessionAsync`, `SessionRestoreFailed`, active extra-directories, `DeleteAgentSessionAsync` |
 | `IDiffBroker` | Fire-and-forget notification (`DiffCompleted`) that a file was created/modified/deleted, for the extension's inline diff overlay — raised *after* the write, not an approval gate |
 | `IPermissionBroker` | Receive permission requests from the agent; prompt the user and return the decision; per-tab auto-approve |
@@ -99,7 +99,8 @@ Protocol integration and process management:
 | `SessionPersistenceWriter` | Single background queue that drains persistence work items in enqueue order and surfaces failures via `PersistFailed` instead of swallowing them |
 | `JsonSessionStore` | Implements `ISessionStore`: `sessions-index.json` + one `messages-{sessionId}.jsonl` per session under the project's `.vs\vsacp\sessions\` folder; disabled (no-op) when there is no real project directory or it is a network path |
 | `ShadowGitCheckpointService` | Implements `ICheckpointService` via a private bare git repo (LibGit2Sharp, no git.exe) at `.vs\vsacp\checkpoints\shadow.git`; excludes build/VCS folders and oversize/locked files |
-| `RevertCoordinator` | Orchestrates "Revert to here": restores the agent's reported files (or everything), truncates persisted history by ordinal, deletes the discarded checkpoints, resets the agent session, and primes the prior-conversation context prefix |
+| `RevertCoordinator` | Orchestrates "Revert to here": forks the agent session at the last kept reply (or drops it when nothing is kept), then restores the agent's reported files (or everything), truncates persisted history by ordinal and deletes the discarded checkpoints |
+| `CutPoints` | Where a chat's conversation can be cut cleanly for "Revert to here" and "Fork from here": nothing kept (`Fresh`), a fork at a reply that ends its turn (`Fork`), or nowhere (`None`) |
 | `LineDiff` | Line-level diff (`LineHunk`s) between two versions of a file's text, for the per-hunk Keep/Undo editor adornment |
 | `DiffKindRules` | Pure rules for merging/classifying pending file changes (the Keep/Undo list) as they arrive and get edited |
 | `Composer` | Pure rules for turning composer state into a `TurnSubmission`, and restoring a reverted message back into the composer (`RestoredDraft`) |
@@ -137,9 +138,11 @@ There is no pre-write approval gate: the agent's file write always succeeds imme
 ## Revert to here
 
 1. Every turn is preceded by a checkpoint (`ICheckpointService.CreateCheckpointAsync`), whose id is stored on the user message.
-2. `ChatSessionController.RevertAsync(checkpointId, includeOther)` flushes pending persistence, then `RevertCoordinator`: restores the files the agent reported changing in the discarded turns (or every file, if `includeOther` or the agent's files are unknown), truncates persisted history by ordinal, deletes the discarded checkpoints, and then gives the agent the kept conversation:
-   - when the agent advertises the unstable `sessionCapabilities.fork` and the last kept message is a reply with an agent message id (`RevertCoordinator.ForkPoint`), `IChatService.TryForkSessionAsync` forks the agent session at that reply (`session/fork`, fork point in `_meta.jetbrains.air.fork`, as claude-agent-acp reads it), closes the old one and persists the fork's id;
-   - otherwise (Cursor and other agents without fork, or a fork that fails or times out) it clears the agent-side session and primes a "prior conversation context" prefix via `IChatService.InitializeWithContextAsync` for the next prompt.
+2. `ChatSessionController.RevertAsync(checkpointId, includeOther)` flushes pending persistence, then `RevertCoordinator` gives the agent the kept conversation first, so a revert the agent cannot follow changes nothing:
+   - `CutPoints` says how the conversation can be cut before the reverted message. `Fork`: the kept part ends on a reply with an agent message id that ends its turn, and `IChatService.ForkSessionAsync` forks the agent session there (`session/fork`, fork point in `_meta.jetbrains.air.fork`, as claude-agent-acp reads it; the agent is started and its session loaded first if it is not running), closes the old one and the fork's id is persisted. `Fresh`: nothing is kept, the agent session is dropped and the next message opens a new one.
+   - `None`, an agent that cannot fork at a message (`IChatService.CanForkAtMessage`: it advertises the unstable `sessionCapabilities.fork` and names itself claude-agent-acp), or a fork that fails or times out throws `ForkFailedException`, and the chat shows a "Not reverted" notice. There is no text fallback.
+
+   Then it restores the files the agent reported changing in the discarded turns (or every file, if `includeOther` or the agent's files are unknown), truncates persisted history by ordinal and deletes the discarded checkpoints. "Fork from here" (`ForkCoordinator`) follows the same cut rules.
 3. `ChatSessionController.PreviewRevertAsync(checkpointId)` computes the same split (agent files vs. everything else) without touching anything, for a confirmation UI.
 
 ## Registration

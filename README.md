@@ -34,7 +34,7 @@ A Visual Studio extension that hosts AI coding agents - Claude Code, Cursor, or 
 VsAcp tracks the **stable ACP v1 protocol**, not v2 or any unstable proposals:
 
 - **Subagents** - no UI for agent-delegated subagent runs; subagent sessions are an unstable ACP proposal, not part of the stable schema
-- **Message-level agent rollback** - the stable protocol has no way to rewind a session to an earlier message. "Revert to here" restores local files from a shadow-git checkpoint, and both it and "Fork from here" give the agent the earlier conversation through the unstable `session/fork` where the agent advertises it (Claude Code does); for agents that don't (Cursor), the agent is re-primed with the prior conversation as context instead of truly rewinding its own session state
+- **Message-level agent rollback** - the stable protocol has no way to rewind a session to an earlier message. "Revert to here" restores local files from a shadow-git checkpoint, and both it and "Fork from here" copy the agent's session up to that point through the unstable `session/fork`, with the fork point in an extension field that Claude Code's agent reads. So they are offered only where the agent's conversation can be cut cleanly: with Claude Code, at a message that follows a finished reply (not right after a turn that was stopped or ended on a tool call); with Cursor and other agents, only at the first message, which keeps nothing
 
 Separately, two methods that *are* in the stable v1 schema aren't wired up yet:
 

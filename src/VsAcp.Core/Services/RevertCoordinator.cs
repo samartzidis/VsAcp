@@ -24,10 +24,10 @@ public sealed class RevertPreview
 }
 
 /// <summary>
-/// Orchestrates the data/agent side of "Revert to here": restore the workspace to a checkpoint,
-/// truncate persisted history by creation-order ordinal, then fork the agent session at the last kept reply
-/// (when the agent supports <c>session/fork</c>) or else reset it and prime the prior-conversation context
-/// prefix. The caller owns UI concerns (busy state, clearing/reloading
+/// Orchestrates the data/agent side of "Revert to here": fork the agent session at the last kept reply (or, when
+/// nothing is kept, drop it), then restore the workspace to a checkpoint and truncate persisted history by
+/// creation-order ordinal. A revert the agent cannot follow (no clean cut, see <see cref="CutPoints"/>, or a failed
+/// fork) throws before anything changes. The caller owns UI concerns (busy state, clearing/reloading
 /// the session, notifying the host to reload editors).
 /// <para>
 /// The restore covers the files the agent reported changing in the discarded turns (the tool steps'
@@ -104,7 +104,24 @@ public sealed class RevertCoordinator
             throw new InvalidOperationException($"Checkpoint {checkpointId} is not a message of this chat; nothing was reverted.");
         }
 
-        // 1. Restore workspace files: the agent's, or everything.
+        var target = allMessages.FirstOrDefault(m => m.CheckpointId == checkpointId);
+
+        // 1. The agent's side first, so a revert the agent cannot follow changes nothing. A fork copies the agent
+        // session up to the last kept reply: the agent keeps the real conversation (tool calls and results included),
+        // and the copy is a session of its own that a later VS load restores. Where no clean cut exists the chat
+        // offers no Revert; a request for one anyway is refused here.
+        var cut = target is null ? CutPoint.Fresh : CutPoints.At(CutPoints.Shape(allMessages), target.Id);
+        Serilog.Log.Information("[Revert] Cut before the reverted message: {Kind} {AgentMessageId}", cut.Kind, cut.AgentMessageId);
+        if (cut.Kind == CutKind.None)
+            throw new ForkFailedException("The agent's conversation cannot be cut at this message: the turn before it did not end on a reply.");
+        string? forkedSessionId = null;
+        if (cut.Kind == CutKind.Fork && _chatService is not null)
+        {
+            forkedSessionId = await _chatService.ForkSessionAsync(cut.AgentMessageId!);
+            Serilog.Log.Information("[Revert] Forked the agent session at {ForkPoint}", cut.AgentMessageId);
+        }
+
+        // 2. Restore workspace files: the agent's, or everything.
         var onlyPaths = includeOther ? null : AgentChangedFiles(allMessages, checkpointId);
         Serilog.Log.Information("[Revert] Restoring {Scope}", onlyPaths is null
             ? (includeOther ? "every file (the user asked)" : "every file (the agent's files are unknown)")
@@ -114,97 +131,37 @@ public sealed class RevertCoordinator
         if (restored.Failed.Count > 0)
             Serilog.Log.Warning("[Revert] {Count} file(s) could not be restored: {Files}", restored.Failed.Count, string.Join(", ", restored.Failed));
 
-        // 2. Find the ordinal of the user message that owns this checkpoint, and the messages to keep.
-        int keepUpToOrdinal = -1;
-        PersistedMessage? target = null;
-        List<PersistedMessage> messagesToKeep = [];
-        // Checkpoints owned by the history being discarded (the target's own checkpoint is kept: it is
-        // the restore point and a resend after the revert builds on it).
+        // 3. Truncate the persisted messages before the reverted one. Its own checkpoint is kept (the restore point,
+        // which a resend after the revert builds on); the later ones belong to the discarded history.
         List<string> discardedCheckpointIds = [];
-        if (store is not null && sid is not null)
+        if (store is not null && sid is not null && target is not null)
         {
-            target = allMessages.FirstOrDefault(m => m.CheckpointId == checkpointId);
-
-            Serilog.Log.Information("[Revert] checkpointId={CheckpointId} totalMessages={Total} targetFound={Found} targetOrdinal={Ordinal}",
-                checkpointId, allMessages.Count, target is not null, target?.Ordinal);
-
-            if (target is not null)
-            {
-                keepUpToOrdinal = target.Ordinal - 1;
-                discardedCheckpointIds = allMessages
-                    .Where(m => m.Ordinal > target.Ordinal && m.CheckpointId is not null)
-                    .Select(m => m.CheckpointId!)
-                    .ToList();
-            }
-
-            messagesToKeep = allMessages
-                .Where(m => m.Ordinal <= keepUpToOrdinal)
-                .OrderBy(m => m.Ordinal)
+            discardedCheckpointIds = allMessages
+                .Where(m => m.Ordinal > target.Ordinal && m.CheckpointId is not null)
+                .Select(m => m.CheckpointId!)
                 .ToList();
-
-            Serilog.Log.Information("[Revert] keepUpToOrdinal={KeepUpTo} messagesToKeep={Count}", keepUpToOrdinal, messagesToKeep.Count);
-
-            // 3. Truncate persisted messages
-            await store.TruncateMessagesAsync(sid, keepUpToOrdinal);
+            Serilog.Log.Information("[Revert] checkpointId={CheckpointId} totalMessages={Total} keepUpToOrdinal={KeepUpTo}",
+                checkpointId, allMessages.Count, target.Ordinal - 1);
+            await store.TruncateMessagesAsync(sid, target.Ordinal - 1);
         }
 
         // 4. Drop this session's later checkpoints. Only those: the shadow repo is shared by every chat
         // tab of the workspace, so "everything newer than the target" would delete other tabs' restore points.
         await _checkpointService.DeleteCheckpointsAsync(discardedCheckpointIds);
 
-        // 5. An agent that can fork its session copies it up to the last kept reply: it keeps the real conversation
-        // (tool calls and results included), and the copy is a session of its own that a later VS load restores.
-        var forkPoint = ForkPoint(messagesToKeep);
-        var forkedSessionId = _chatService is not null && forkPoint is not null
-            ? await _chatService.TryForkSessionAsync(forkPoint)
-            : null;
-        Serilog.Log.Information("[Revert] {Outcome}", forkedSessionId is not null ? $"Forked the agent session at {forkPoint}"
-            : forkPoint is null ? "No fork point in the kept conversation; resetting the agent session"
-            : "The agent did not fork its session; resetting it");
+        // 5. The chat's agent session is the fork, or (nothing kept) none: the next message starts a new one on the
+        // running agent, and the persisted id is cleared so a later VS load does not session/load the old history.
         if (forkedSessionId is not null)
         {
             await SetPersistedAcpSessionIdAsync(store, sid, forkedSessionId);
-            return target;
         }
-
-        // Otherwise drop the old agent session (the agent process stays for the next one) and erase the persisted
-        // ACP session ID so that on the next VS load, EnablePersistence gets null and never calls
-        // session/load with the old ID (which would replay the full pre-revert history from Cursor's backend).
-        _chatService?.ResetSession();
-        await SetPersistedAcpSessionIdAsync(store, sid, null);
-
-        // 5b. Prime the prior-conversation context: a prefix block transparently prepended to the
-        // user's first real message after the revert (no new ACP session here - that happens lazily
-        // on the first SendMessageAsync, so the context rides a genuine user turn Cursor cannot strip).
-        Serilog.Log.Information("[Revert] chatServiceNull={Null} messagesToKeepCount={Count} - will{Skip} prime context prefix",
-            _chatService is null, messagesToKeep.Count, (_chatService is null || messagesToKeep.Count == 0) ? " SKIP" : "");
-        if (_chatService is not null && messagesToKeep.Count > 0)
+        else if (cut.Kind == CutKind.Fresh)
         {
-            try
-            {
-                await _chatService.InitializeWithContextAsync(messagesToKeep);
-                Serilog.Log.Information("[Revert] Context prefix primed");
-            }
-            catch (Exception ex)
-            {
-                Serilog.Log.Warning(ex, "[Revert] Context prefix priming failed - agent will start with no prior context");
-            }
+            _chatService?.ResetSession();
+            await SetPersistedAcpSessionIdAsync(store, sid, null);
         }
 
         return target;
-    }
-
-    /// <summary>
-    /// The agent's id of the message that ends the conversation a revert keeps, to fork the agent session at: the
-    /// last kept message, when it is a reply that carries one. Null when nothing is kept, when the kept turn ended in
-    /// a tool call or thinking (stopped mid-way: a fork there could leave a tool call without its result), or when the
-    /// reply has no id (an agent that sends none, or history saved before ids were kept).
-    /// </summary>
-    public static string? ForkPoint(IReadOnlyList<PersistedMessage> messagesToKeep)
-    {
-        var last = messagesToKeep.LastOrDefault(m => m.ItemType is nameof(ChatItemType.User) or nameof(ChatItemType.Assistant)
-            or nameof(ChatItemType.Thinking) or nameof(ChatItemType.ToolStep));
-        return last is { ItemType: nameof(ChatItemType.Assistant), AgentMessageId: { Length: > 0 } id } ? id : null;
     }
 
     private static async Task SetPersistedAcpSessionIdAsync(ISessionStore? store, string? sid, string? acpSessionId)

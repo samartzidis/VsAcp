@@ -154,7 +154,8 @@ internal sealed class ComposerBridge : IDisposable
         ActiveFolders: _vm.ActiveAdditionalDirectories?
             .Select(p => new FolderDto(p, FolderName(p), "active"))
             .ToList(),
-        Agent: _vm.AgentLogo);
+        Agent: _vm.AgentLogo,
+        CanFork: _vm.CanForkAtMessage);
 
     /// <summary>The shared folders as the page shows them; <paramref name="supported"/> is whether the agent uses them (null: not known yet).</summary>
     internal static FoldersDto FoldersStateOf(VsAcp.Core.Services.ExtraFoldersController folders, bool? supported) => new(
