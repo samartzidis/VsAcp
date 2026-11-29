@@ -47,7 +47,7 @@ public class ChatSessionControllerTests
     [Theory]
     [InlineData(false, false, "fake-session-1")] // a turn saved the id
     [InlineData(true, true, "fake-session-2")]   // a revert forked the session
-    [InlineData(true, false, null)]              // a revert reset the session; the next message starts a new one
+    [InlineData(true, false, null)]              // a revert to the first message dropped the session; the next message starts a new one
     public async Task Reopening_a_tab_resumes_the_agent_session_the_store_holds_now(bool revert, bool canFork, string? expected)
     {
         using var h = await ChatHarness.CreateAsync(new
@@ -55,6 +55,7 @@ public class ChatSessionControllerTests
             agentCapabilities = canFork
                 ? (object)new { loadSession = false, sessionCapabilities = new { fork = new { } } }
                 : new { loadSession = false },
+            agentName = AgentPresets.ClaudeCodeAgentName,
             turns = new[] { new { steps = new object[] { new { say = "ok", messageId = "m-ok" } } } }
         });
         Assert.Null(h.Entry.AcpSessionId); // what the host's chat list read when the chat was created
@@ -62,7 +63,8 @@ public class ChatSessionControllerTests
         if (revert)
         {
             await h.SendAsync("two");
-            await h.RevertToUserMessageAsync(1);
+            // Without a fork only the first message can be reverted to.
+            await h.RevertToUserMessageAsync(canFork ? 1 : 0);
         }
         await h.FlushAsync(); // the closed tab's queued writes land
 
@@ -154,8 +156,18 @@ public class ChatSessionControllerTests
     [Fact]
     public async Task A_revert_started_straight_after_a_turn_still_sees_its_last_message()
     {
-        // The coordinator reads the store; without the flush the assistant reply may not have landed yet.
-        using var h = await ChatHarness.CreateAsync();
+        // The coordinator reads the store; without the flush the assistant reply may not have landed yet (and the
+        // revert would see no reply to fork the agent session at).
+        using var h = await ChatHarness.CreateAsync(new
+        {
+            agentCapabilities = new { loadSession = false, sessionCapabilities = new { fork = new { }, close = new { } } },
+            agentName = AgentPresets.ClaudeCodeAgentName,
+            turns = new object[]
+            {
+                new { when = "one", steps = new object[] { new { say = "OK", messageId = "m-one" } } },
+                new { steps = new object[] { new { say = "OK", messageId = "m-ok" } } }
+            }
+        });
         await h.SendAsync("one");
         await h.SendAsync("two");
 

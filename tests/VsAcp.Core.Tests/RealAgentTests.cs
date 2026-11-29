@@ -119,7 +119,7 @@ public class RealAgentTests
         // What a fork button would do in tab A's process: fork at the pelican reply, then let go of the fork
         // (session/close) so only the new tab's process holds it. Today's fork also closes the source; tab A
         // reloads it at the end.
-        var fork = await a.Service.TryForkSessionAsync(pelicanReply!);
+        var fork = await a.Service.ForkSessionAsync(pelicanReply!);
         Assert.NotNull(fork);
         a.Service.ResetSession();
 

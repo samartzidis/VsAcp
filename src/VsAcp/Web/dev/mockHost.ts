@@ -40,6 +40,7 @@ export const defaultState: ComposerState = {
   folders: null,
   activeFolders: null,
   agent: null,
+  canFork: true,
 };
 
 /** The tab the harness opens first. Tests that do not name a tab talk to this one. */

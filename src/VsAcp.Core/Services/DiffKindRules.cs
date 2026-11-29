@@ -38,10 +38,11 @@ public static class DiffKindRules
     }
 
     /// <summary>
-    /// Undoes a pending change on disk: a created file is deleted, anything else gets its original content back
-    /// (a deleted file is recreated, with its folder if that is gone too). Throws on I/O errors.
+    /// Undoes a pending change on disk: a created file is deleted, anything else gets its original back byte for byte
+    /// (<see cref="FileText.Bytes"/>: its encoding and byte order mark too; a deleted file is recreated, with its
+    /// folder if that is gone too). Throws on I/O errors.
     /// </summary>
-    public static void RestoreOriginal(DiffKind kind, string path, string originalContent)
+    public static void RestoreOriginal(DiffKind kind, string path, FileText original)
     {
         if (kind == DiffKind.Added)
         {
@@ -51,6 +52,6 @@ public static class DiffKindRules
 
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-        File.WriteAllText(path, originalContent);
+        File.WriteAllBytes(path, original.Bytes);
     }
 }

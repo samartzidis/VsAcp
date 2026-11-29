@@ -90,6 +90,9 @@ public sealed class ChatHarness : IDisposable
     public ICheckpointService Checkpoints { get; }
     /// <summary>Where the pending-file-change reports land (the Visual Studio side subscribes to it).</summary>
     public IDiffBroker Diffs { get; }
+
+    /// <summary>The tab's pending-changes list (the host feeds it the reported diffs; a test does that itself).</summary>
+    public VsAcp.Core.Services.PendingChanges Pending => _provider.GetRequiredService<VsAcp.Core.Services.PendingChanges>();
     public IPermissionBroker Permissions { get; }
 
     /// <summary>

@@ -32,60 +32,198 @@ public readonly record struct TextReplacement(int Start, int Length, string Text
 public static class LineDiff
 {
     /// <summary>
-    /// Above this many cells (changed lines of one version times those of the other, after the common start and end
-    /// are trimmed) the changed middle is reported as one hunk instead of being diffed line by line, which needs a
-    /// table of that size (4 bytes a cell).
+    /// The most work (steps of the search, roughly the lines involved times the number of changed lines) one
+    /// <see cref="Compute"/> may do. A region still undecided when it runs out is reported as one changed block; the
+    /// result is still a correct diff, only coarser there.
     /// </summary>
-    public const long DefaultMaxLcsCells = 2_000_000;
+    public const long DefaultMaxEditCost = 2_000_000;
 
-    public static IReadOnlyList<LineHunk> Compute(string original, string current, long maxLcsCells = DefaultMaxLcsCells)
+    /// <summary>
+    /// The hunks between two texts: a minimal line diff (the Myers O(ND) algorithm, in linear space), so changes far
+    /// apart in a large file stay separate hunks.
+    /// </summary>
+    public static IReadOnlyList<LineHunk> Compute(string original, string current, long maxEditCost = DefaultMaxEditCost)
     {
         var a = Lines.Split(original);
         var b = Lines.Split(current);
 
-        int prefix = 0;
-        while (prefix < a.Count && prefix < b.Count && a.Key(prefix) == b.Key(prefix)) prefix++;
-        int suffix = 0;
-        while (suffix < a.Count - prefix && suffix < b.Count - prefix
-               && a.Key(a.Count - 1 - suffix) == b.Key(b.Count - 1 - suffix))
-            suffix++;
+        // Lines become numbers, so comparing two is one integer compare.
+        var ids = new Dictionary<string, int>(StringComparer.Ordinal);
+        var x = Intern(a, ids);
+        var y = Intern(b, ids);
+        var matchedA = new bool[x.Length];
+        var matchedB = new bool[y.Length];
+        MatchLines(x, y, matchedA, matchedB, new Budget(maxEditCost));
 
-        int m = a.Count - prefix - suffix, n = b.Count - prefix - suffix;
+        // The k-th matched line of one text pairs with the k-th of the other; each run of unmatched lines between
+        // two pairs is one hunk.
         var hunks = new List<LineHunk>();
-        if (m == 0 && n == 0) return hunks;
-        if (m == 0 || n == 0 || (long)m * n > maxLcsCells)
+        int i = 0, j = 0;
+        while (i < x.Length || j < y.Length)
         {
-            hunks.Add(Hunk(a, prefix, m, prefix, n));
-            return hunks;
-        }
-
-        // dp[i, j] = length of the longest common subsequence of a[prefix + i ..] and b[prefix + j ..].
-        var dp = new int[m + 1, n + 1];
-        for (int i = m - 1; i >= 0; i--)
-            for (int j = n - 1; j >= 0; j--)
-                dp[i, j] = a.Key(prefix + i) == b.Key(prefix + j)
-                    ? dp[i + 1, j + 1] + 1
-                    : Math.Max(dp[i + 1, j], dp[i, j + 1]);
-
-        // Walk forward; each run of unmatched lines between two matches is one hunk.
-        int x = 0, y = 0, gapX = 0, gapY = 0;
-        while (x < m || y < n)
-        {
-            if (x < m && y < n && a.Key(prefix + x) == b.Key(prefix + y))
+            if (i < x.Length && j < y.Length && matchedA[i] && matchedB[j])
             {
-                if (x > gapX || y > gapY) hunks.Add(Hunk(a, prefix + gapX, x - gapX, prefix + gapY, y - gapY));
-                x++;
-                y++;
-                gapX = x;
-                gapY = y;
+                i++;
+                j++;
+                continue;
             }
-            else if (y >= n || (x < m && dp[x + 1, y] >= dp[x, y + 1]))
-                x++;
-            else
-                y++;
+            int oldStart = i, newStart = j;
+            while (i < x.Length && !matchedA[i]) i++;
+            while (j < y.Length && !matchedB[j]) j++;
+            hunks.Add(Hunk(a, oldStart, i - oldStart, newStart, j - newStart));
         }
-        if (x > gapX || y > gapY) hunks.Add(Hunk(a, prefix + gapX, x - gapX, prefix + gapY, y - gapY));
         return hunks;
+    }
+
+    static int[] Intern(Lines lines, Dictionary<string, int> ids)
+    {
+        var result = new int[lines.Count];
+        for (int i = 0; i < result.Length; i++)
+        {
+            var key = lines.Key(i);
+            if (!ids.TryGetValue(key, out var id)) ids[key] = id = ids.Count;
+            result[i] = id;
+        }
+        return result;
+    }
+
+    sealed class Budget
+    {
+        long _remaining;
+        public Budget(long remaining) => _remaining = remaining;
+        public bool Take(long amount) => (_remaining -= amount) >= 0;
+    }
+
+    /// <summary>
+    /// Marks the lines of a longest common subsequence of <paramref name="x"/> and <paramref name="y"/>: trims the
+    /// common start and end of each region, splits what is left at its middle snake and goes on with both halves.
+    /// A work list instead of recursion, so a long diff cannot overflow the stack.
+    /// </summary>
+    static void MatchLines(int[] x, int[] y, bool[] matchedA, bool[] matchedB, Budget budget)
+    {
+        var regions = new Stack<(int ALo, int AHi, int BLo, int BHi)>();
+        regions.Push((0, x.Length, 0, y.Length));
+        var wholeMiddle = true;
+        while (regions.Count > 0)
+        {
+            var (aLo, aHi, bLo, bHi) = regions.Pop();
+            while (aLo < aHi && bLo < bHi && x[aLo] == y[bLo])
+            {
+                matchedA[aLo++] = true;
+                matchedB[bLo++] = true;
+            }
+            while (aLo < aHi && bLo < bHi && x[aHi - 1] == y[bHi - 1])
+            {
+                matchedA[--aHi] = true;
+                matchedB[--bHi] = true;
+            }
+            if (aLo == aHi || bLo == bHi) continue;
+
+            // Nothing in common (a rewritten file): no search needed, the whole middle is one changed block. Checked
+            // only for the whole middle, where the search would be longest; smaller regions find out within budget.
+            if (wholeMiddle && !ShareALine(x, aLo, aHi, y, bLo, bHi)) continue;
+            wholeMiddle = false;
+
+            // No split (nothing in common, or out of budget): the whole region stays one changed block.
+            if (!MiddleSnake(x, aLo, aHi, y, bLo, bHi, budget, out var splitA, out var splitB)) continue;
+            regions.Push((aLo, splitA, bLo, splitB));
+            regions.Push((splitA, aHi, splitB, bHi));
+        }
+    }
+
+    static bool ShareALine(int[] x, int aLo, int aHi, int[] y, int bLo, int bHi)
+    {
+        var inB = new HashSet<int>();
+        for (int j = bLo; j < bHi; j++) inB.Add(y[j]);
+        for (int i = aLo; i < aHi; i++)
+            if (inB.Contains(x[i])) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// The Myers bisection: walks the shortest edit paths from both ends of the region at once and returns the point
+    /// where they meet. False when the region has no line in common, or when <paramref name="budget"/> runs out.
+    /// </summary>
+    static bool MiddleSnake(int[] x, int aLo, int aHi, int[] y, int bLo, int bHi, Budget budget, out int splitA, out int splitB)
+    {
+        splitA = splitB = 0;
+        int n = aHi - aLo, m = bHi - bLo;
+        int maxD = (n + m + 1) / 2;
+        int offset = maxD + 1, length = 2 * maxD + 3;
+        var forward = new int[length];
+        var reverse = new int[length];
+        for (int i = 0; i < length; i++) forward[i] = reverse[i] = -1;
+        forward[offset + 1] = 0;
+        reverse[offset + 1] = 0;
+
+        int delta = n - m;
+        bool checkInForward = (delta & 1) != 0;
+        int kForwardStart = 0, kForwardEnd = 0, kReverseStart = 0, kReverseEnd = 0;
+
+        for (int d = 0; d < maxD; d++)
+        {
+            if (!budget.Take(2 * d + 2)) return false;
+
+            for (int k = -d + kForwardStart; k <= d - kForwardEnd; k += 2)
+            {
+                int ko = offset + k;
+                int x1 = k == -d || (k != d && forward[ko - 1] < forward[ko + 1]) ? forward[ko + 1] : forward[ko - 1] + 1;
+                int y1 = x1 - k;
+                int snakeStart = x1;
+                while (x1 < n && y1 < m && x[aLo + x1] == y[bLo + y1])
+                {
+                    x1++;
+                    y1++;
+                }
+                if (!budget.Take(x1 - snakeStart)) return false;
+                forward[ko] = x1;
+                if (x1 > n) kForwardEnd += 2;        // ran off the right edge
+                else if (y1 > m) kForwardStart += 2; // ran off the bottom edge
+                else if (checkInForward)
+                {
+                    int ro = offset + delta - k;
+                    if (ro >= 0 && ro < length && reverse[ro] != -1 && x1 >= n - reverse[ro])
+                        return Split(aLo + x1, bLo + y1, aLo, aHi, bLo, bHi, out splitA, out splitB);
+                }
+            }
+
+            for (int k = -d + kReverseStart; k <= d - kReverseEnd; k += 2)
+            {
+                int ko = offset + k;
+                int x2 = k == -d || (k != d && reverse[ko - 1] < reverse[ko + 1]) ? reverse[ko + 1] : reverse[ko - 1] + 1;
+                int y2 = x2 - k;
+                int snakeStart = x2;
+                while (x2 < n && y2 < m && x[aLo + n - x2 - 1] == y[bLo + m - y2 - 1])
+                {
+                    x2++;
+                    y2++;
+                }
+                if (!budget.Take(x2 - snakeStart)) return false;
+                reverse[ko] = x2;
+                if (x2 > n) kReverseEnd += 2;
+                else if (y2 > m) kReverseStart += 2;
+                else if (!checkInForward)
+                {
+                    int fo = offset + delta - k;
+                    if (fo >= 0 && fo < length && forward[fo] != -1)
+                    {
+                        int x1 = forward[fo];
+                        int y1 = x1 - (fo - offset);
+                        if (x1 >= n - x2)
+                            return Split(aLo + x1, bLo + y1, aLo, aHi, bLo, bHi, out splitA, out splitB);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // A split at a corner of the region would hand the same region back: treat it as no split, so the work list ends.
+    static bool Split(int atA, int atB, int aLo, int aHi, int bLo, int bHi, out int splitA, out int splitB)
+    {
+        splitA = atA;
+        splitB = atB;
+        return !((atA == aLo && atB == bLo) || (atA == aHi && atB == bHi));
     }
 
     /// <summary>The original with <paramref name="hunk"/> applied: keeping it makes it part of the starting point, so it is no longer a change.</summary>

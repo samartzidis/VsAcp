@@ -49,6 +49,12 @@ function CopyButton({ getText }: { getText: () => string }) {
   );
 }
 
+/** Whether the agent's conversation can be cut at `m` with this chat's agent: Revert and Fork are offered only there. */
+function useCanCut(m: ChatMessage): boolean {
+  const { composer } = useChat();
+  return m.rewind === 'fresh' || (m.rewind === 'fork' && composer.value.canFork);
+}
+
 function ForkButton({ messageId }: { messageId: string }) {
   const { post, reverting } = useChat();
   return (
@@ -83,6 +89,7 @@ function Chips({ items, glyph = '📄 ' }: { items: { text: string; title?: stri
 function UserMessage({ m }: { m: ChatMessage }) {
   const { post, reverting } = useChat();
   const content = useRef<HTMLDivElement>(null);
+  const canCut = useCanCut(m);
   return (
     <div id={'msg-' + m.id} class="msg msg-user" data-type="User">
       {m.imageDataUris && m.imageDataUris.length > 0 && (
@@ -103,7 +110,7 @@ function UserMessage({ m }: { m: ChatMessage }) {
       {/* one row with Copy rightmost, as on replies, and Fork between it and Revert: in a one-line bubble a corner
           Copy sat right above Revert */}
       <div class="msg-actions">
-        {m.checkpointId && (
+        {m.checkpointId && canCut && (
           <button
             type="button"
             class="msg-action-btn msg-revert-btn"
@@ -118,7 +125,7 @@ function UserMessage({ m }: { m: ChatMessage }) {
             <RevertIcon />
           </button>
         )}
-        <ForkButton messageId={m.id} />
+        {canCut && <ForkButton messageId={m.id} />}
         <CopyButton getText={() => content.current?.innerText ?? ''} />
       </div>
     </div>
@@ -127,6 +134,7 @@ function UserMessage({ m }: { m: ChatMessage }) {
 
 function AssistantMessage({ m }: { m: ChatMessage }) {
   const content = useRef<HTMLDivElement>(null);
+  const canCut = useCanCut(m);
   return (
     <div id={'msg-' + m.id} class="msg msg-assistant" data-type="Assistant">
       <div class="msg-assistant-inner">
@@ -140,7 +148,7 @@ function AssistantMessage({ m }: { m: ChatMessage }) {
       </div>
       {/* its own row under the reply, so the icons never cover text; always there, so a reply does not grow when it ends */}
       <div class="msg-actions">
-        {!m.isStreaming && <ForkButton messageId={m.id} />}
+        {!m.isStreaming && canCut && <ForkButton messageId={m.id} />}
         <CopyButton getText={() => content.current?.innerText ?? ''} />
       </div>
     </div>

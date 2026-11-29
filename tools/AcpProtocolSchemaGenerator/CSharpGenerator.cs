@@ -251,6 +251,12 @@ public class CSharpGenerator
         var values = CollectEnumValues(info.Schema);
         if (values.Count == 0) return;
 
+        if (IsOpenEnum(info.Schema))
+        {
+            GenerateOpenStringEnum(sb, info, values);
+            return;
+        }
+
         sb.AppendLine($"[JsonConverter(typeof(JsonStringEnumConverter<{info.Name}>))]");
         sb.AppendLine($"public enum {info.Name}");
         sb.AppendLine("{");
@@ -263,6 +269,67 @@ public class CSharpGenerator
             sb.AppendLine(i < values.Count - 1 ? "," : "");
         }
 
+        sb.AppendLine("}");
+        sb.AppendLine();
+    }
+
+    // A const enum with a catch-all string branch ("other": any further value, e.g. SessionConfigOptionCategory, whose
+    // schema says clients MUST handle unknown values gracefully). A closed enum would fail the whole message on a value
+    // a newer agent sends.
+    static bool IsOpenEnum(JsonElement schema)
+    {
+        if (!schema.TryGetProperty("anyOf", out var arr) && !schema.TryGetProperty("oneOf", out arr))
+            return false;
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.TryGetProperty("type", out var t) && t.GetString() == "string"
+                && !item.TryGetProperty("const", out _) && !item.TryGetProperty("$ref", out _))
+                return true;
+        }
+        return false;
+    }
+
+    // An open enum: the known values plus Unknown, which any other string reads as. The raw string is not kept, so
+    // writing Unknown throws (these values come from the agent; the client never sends them back).
+    static void GenerateOpenStringEnum(StringBuilder sb, TypeInfo info, List<(string jsonValue, string csharpName)> values)
+    {
+        if (values.Any(v => v.csharpName == "Unknown"))
+            throw new InvalidOperationException($"{info.Name} has a value named Unknown, which the open-enum fallback needs.");
+
+        sb.AppendLine($"/// <summary>Open enum: a value the schema does not list reads as <see cref=\"Unknown\"/>.</summary>");
+        sb.AppendLine($"[JsonConverter(typeof({info.Name}JsonConverter))]");
+        sb.AppendLine($"public enum {info.Name}");
+        sb.AppendLine("{");
+        foreach (var (_, csharpName) in values)
+            sb.AppendLine($"    {csharpName},");
+        sb.AppendLine("    /// <summary>A value this schema version does not list (e.g. from a newer agent).</summary>");
+        sb.AppendLine("    Unknown");
+        sb.AppendLine("}");
+        sb.AppendLine();
+
+        sb.AppendLine($"public sealed class {info.Name}JsonConverter : JsonConverter<{info.Name}>");
+        sb.AppendLine("{");
+        sb.AppendLine($"    public override {info.Name} Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        if (reader.TokenType != JsonTokenType.String)");
+        sb.AppendLine($"            throw new JsonException(\"{info.Name} must be a string.\");");
+        sb.AppendLine("        return reader.GetString() switch");
+        sb.AppendLine("        {");
+        foreach (var (jsonValue, csharpName) in values)
+            sb.AppendLine($"            \"{jsonValue}\" => {info.Name}.{csharpName},");
+        sb.AppendLine($"            _ => {info.Name}.Unknown");
+        sb.AppendLine("        };");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+        sb.AppendLine($"    public override void Write(Utf8JsonWriter writer, {info.Name} value, JsonSerializerOptions options)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        writer.WriteStringValue(value switch");
+        sb.AppendLine("        {");
+        foreach (var (jsonValue, csharpName) in values)
+            sb.AppendLine($"            {info.Name}.{csharpName} => \"{jsonValue}\",");
+        sb.AppendLine($"            _ => throw new JsonException($\"{info.Name}.{{value}} has no JSON value to write.\")");
+        sb.AppendLine("        });");
+        sb.AppendLine("    }");
         sb.AppendLine("}");
         sb.AppendLine();
     }
@@ -303,7 +370,7 @@ public class CSharpGenerator
                 else if (item.TryGetProperty("type", out var t) && t.GetString() == "string"
                     && !item.TryGetProperty("const", out _))
                 {
-                    // Catch-all "other" variant - skip, can't represent in enum
+                    // Catch-all "other" variant: not a value of its own; an open enum reads it as Unknown (IsOpenEnum)
                 }
             }
         }

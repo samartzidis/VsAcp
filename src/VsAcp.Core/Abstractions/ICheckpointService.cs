@@ -65,12 +65,25 @@ public interface ICheckpointService
     Task<RestorePreview> PreviewRestoreAsync(string checkpointId, IReadOnlyCollection<string>? onlyPaths = null, CancellationToken ct = default);
 
     /// <summary>
-    /// Compares the workspace with the latest checkpoint (the state when the current turn started), the
-    /// way <see cref="PreviewRestoreAsync"/> does: <c>Modified</c> = changed on disk, <c>Recreated</c> =
-    /// removed since, <c>Deleted</c> = created since. Unlike <see cref="PreviewRestoreAsync"/> the paths are
-    /// <b>absolute</b>. Null when there is no checkpoint (or the service is disabled for this workspace).
+    /// The checkpoint this chat took when its current (or last) turn started: the one this instance created last.
+    /// Never another tab's, although the shadow repo is shared. Null before the first turn and once that checkpoint is
+    /// deleted (a revert).
     /// </summary>
-    Task<RestorePreview?> PreviewChangesSinceLatestCheckpointAsync(CancellationToken ct = default);
+    string? TurnCheckpointId { get; }
+
+    /// <summary>
+    /// Compares the workspace with the turn checkpoint (<see cref="TurnCheckpointId"/>), the way
+    /// <see cref="PreviewRestoreAsync"/> does: <c>Modified</c> = changed on disk, <c>Recreated</c> = removed since,
+    /// <c>Deleted</c> = created since. Unlike <see cref="PreviewRestoreAsync"/> the paths are <b>absolute</b>. Null
+    /// when there is no turn checkpoint (or the service is disabled for this workspace).
+    /// </summary>
+    Task<RestorePreview?> PreviewChangesSinceTurnCheckpointAsync(CancellationToken ct = default);
+
+    /// <summary>Stores <paramref name="content"/> in the shadow repo and returns its id (for <see cref="ReadContent"/>). Null on failure.</summary>
+    string? StoreContent(byte[] content);
+
+    /// <summary>The bytes <see cref="StoreContent"/> stored under <paramref name="id"/>, or null when they are not there.</summary>
+    byte[]? ReadContent(string id);
 
     /// <summary>
     /// Deletes exactly the given checkpoints (unknown ids are ignored). Call after a successful
@@ -83,25 +96,26 @@ public interface ICheckpointService
     /// <summary>
     /// Gives each of the given checkpoints a second id naming the same snapshot, for a chat forked from another one:
     /// the shadow repo is shared, so the forked chat's messages need checkpoints the other chat's reverts do not
-    /// delete. A copy keeps its original's time, so it never becomes the latest checkpoint. Returns original id to
+    /// delete. A copy keeps its original's time, so it never becomes the newest checkpoint (the base of the next
+    /// incremental snapshot). Returns original id to
     /// copy id; unknown ids are left out.
     /// </summary>
     Task<IReadOnlyDictionary<string, string>> CloneCheckpointsAsync(IReadOnlyCollection<string> checkpointIds, CancellationToken ct = default);
 
     /// <summary>
-    /// Returns the text content of <paramref name="absolutePath"/> as stored in the latest
-    /// checkpoint, or <see langword="null"/> if the file was not tracked at checkpoint time
-    /// (new file) or no checkpoint exists yet.
+    /// Returns the exact bytes of <paramref name="absolutePath"/> as stored in the turn checkpoint
+    /// (<see cref="TurnCheckpointId"/>), or <see langword="null"/> if the file was not in it (new file, or one the
+    /// snapshot cannot hold) or there is no turn checkpoint.
     /// This is a fast synchronous read - LibGit2Sharp blob reads do not require I/O scheduling.
     /// </summary>
-    string? GetFileAtLatestCheckpoint(string absolutePath);
+    byte[]? GetFileAtTurnCheckpoint(string absolutePath);
 
     /// <summary>
-    /// True only when the latest checkpoint <em>proves</em> the file did not exist yet: a checkpoint
+    /// True only when the turn checkpoint <em>proves</em> the file did not exist yet: a checkpoint
     /// exists, the path is inside the workspace, it is of a kind the snapshot captures (not in an
     /// excluded folder, not an excluded extension), it is not recorded as present-but-uncaptured
     /// (oversize or locked), and it is not in the snapshot. False in every doubtful case (no
     /// checkpoint, excluded path, ...), so callers can treat a "true" as safe grounds to delete the file.
     /// </summary>
-    bool WasAbsentAtLatestCheckpoint(string absolutePath);
+    bool WasAbsentAtTurnCheckpoint(string absolutePath);
 }

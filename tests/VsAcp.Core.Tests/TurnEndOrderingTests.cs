@@ -105,10 +105,12 @@ public class TurnEndOrderingTests
         public event Action<string>? TitleChanged { add { } remove { } }
         public void ClearHistory() { }
         public void ResetSession() { }
-        public Task<string?> TryForkSessionAsync(string agentMessageId, CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
-        public Task<string?> TryForkSessionForOtherChatAsync(string agentMessageId, CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
-        public Task InitializeWithContextAsync(IReadOnlyList<PersistedMessage> messages, PriorContextOrigin origin = PriorContextOrigin.Revert,
-            CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public bool CanForkAtMessage => false;
+        public event Action? CanForkAtMessageChanged { add { } remove { } }
+        public Task<string> ForkSessionAsync(string agentMessageId, CancellationToken cancellationToken = default) =>
+            throw new ForkFailedException("no fork");
+        public Task<string> ForkSessionForOtherChatAsync(string agentMessageId, CancellationToken cancellationToken = default) =>
+            throw new ForkFailedException("no fork");
         public void PrimeForkNote() { }
         public void Cancel() { }
         public decimal? GetSessionCost() => null;

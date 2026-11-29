@@ -67,6 +67,24 @@ public sealed class SessionUpdateAdapterTests : IDisposable
     }
 
     [Fact]
+    public async Task A_notice_severity_this_schema_does_not_list_shows_as_info()
+    {
+        await Send(new SessionUpdateNotice { Severity = NoticeSeverity.Unknown, Title = "Heads up" });
+
+        Assert.Equal(OutputItemStatus.Info, Assert.Single(_listener.Started).Status);
+    }
+
+    [Fact]
+    public async Task A_compaction_status_this_schema_does_not_list_does_not_end_the_compaction()
+    {
+        await Send(Compaction("c1", CompactionStatus.InProgress));
+        await Send(Compaction("c1", CompactionStatus.Unknown));
+        await Send(Compaction("c1", CompactionStatus.Completed));
+
+        Assert.Equal("Context compacted", Assert.Single(_listener.Completed).Title);
+    }
+
+    [Fact]
     public async Task Notice_without_a_description_has_no_body()
     {
         await Send(new SessionUpdateNotice { Severity = NoticeSeverity.Info, Title = "Hi", Description = "  " });

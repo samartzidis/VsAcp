@@ -285,6 +285,38 @@ describe('buttons and links', () => {
     assert.deepEqual(await lastOf('fork'), { type: 'fork', messageId: 'u1' });
   });
 
+  test('Revert and Fork are offered only where the agent conversation can be cut', async () => {
+    await load(
+      msg({ id: 'u1', type: 'User', content: 'first', checkpointId: 'cp-1', rewind: 'fresh' }),
+      msg({ id: 'a1', type: 'Assistant', content: 'mid-turn reply', rewind: 'none' }),
+      msg({ id: 's1', type: 'ToolStep', title: 'Read file', rewind: 'none' }),
+      msg({ id: 'u2', type: 'User', content: 'after a stopped turn', checkpointId: 'cp-2', rewind: 'none' }),
+      msg({ id: 'a2', type: 'Assistant', content: 'ends its turn', rewind: 'fork' }),
+      msg({ id: 'u3', type: 'User', content: 'after a reply', checkpointId: 'cp-3', rewind: 'fork' }),
+    );
+    const offered = async () => ({
+      revert: await page.locator('.msg-revert-btn').evaluateAll((els) => els.map((e) => e.closest('.msg').id)),
+      fork: await page.locator('.msg-fork-btn').evaluateAll((els) => els.map((e) => e.closest('.msg').id)),
+    });
+    assert.deepEqual(await offered(), { revert: ['msg-u1', 'msg-u3'], fork: ['msg-u1', 'msg-a2', 'msg-u3'] });
+
+    // An agent that cannot fork at a message: only the first message, which keeps nothing.
+    await setState({ canFork: false });
+    assert.deepEqual(await offered(), { revert: ['msg-u1'], fork: ['msg-u1'] });
+    await setState({ canFork: true });
+    assert.deepEqual(await offered(), { revert: ['msg-u1', 'msg-u3'], fork: ['msg-u1', 'msg-a2', 'msg-u3'] });
+  });
+
+  test('a sync that changes where the conversation can be cut updates the buttons', async () => {
+    await load(msg({ id: 'a1', type: 'Assistant', content: 'reply', rewind: 'fork' }));
+    assert.equal(await msgEl('a1').locator('.msg-fork-btn').count(), 1);
+    await deliver({ type: 'messages.sync', syncId: 'r', messages: [
+      msg({ id: 'a1', type: 'Assistant', content: 'reply', rewind: 'none' }),
+      msg({ id: 's1', type: 'ToolStep', title: 'Read file', rewind: 'none' }),
+    ] });
+    await page.waitForFunction(() => !document.querySelector('#msg-a1 .msg-fork-btn'));
+  });
+
   test('Revert and Fork are disabled while a revert runs, Copy is not', async () => {
     await load(
       msg({ id: 'u1', type: 'User', content: 'question', checkpointId: 'cp-7' }),

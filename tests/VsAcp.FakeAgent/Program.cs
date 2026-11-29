@@ -17,8 +17,11 @@ namespace VsAcp.FakeAgent;
 // Scenario:
 //   {
 //     "agentCapabilities": { ... },        // initialize result (default: loadSession=false)
+//     "agentName": "...",                  // initialize's agentInfo.name (default "fake-agent"); VsAcp forks at a
+//                                          // message only for claude-agent-acp's name
 //     "newSession": { "configOptions": [], "modes": {...} },   // merged into the session/new result
-//     "replayOnLoad": [ <sessionUpdate>, ... ],                // sent during session/load (history replay)
+//     "replayOnLoad": [ <sessionUpdate>, ... ],                // sent during session/load (history replay); their
+//                                                              // "messageId"s become fork points of the loaded session
 //     "failLoad": true,                                        // session/load answers with an error (session gone)
 //     "configOptionsOnSet": [ ... ],                           // result of session/set_config_option (default: [])
 //     "updatesOnClose": [ <sessionUpdate>, ... ],              // sent for the closed session during session/close
@@ -28,8 +31,7 @@ namespace VsAcp.FakeAgent;
 //     "turns": [ { "when": "text", "steps": [ <step>, ... ] }, ... ]
 //   }
 // A prompt runs the first turn whose "when" is contained in the user's text (a turn without "when" is the
-// fallback). Matching ignores a revert's <prior_conversation_context> prefix: only the text after the last
-// "My next request:" line counts, so a replayed earlier prompt never selects the wrong turn.
+// fallback). Matching ignores a forked chat's note: only the text after the last "My next request:" line counts.
 //
 // session/fork works like claude-agent-acp's (advertise it with agentCapabilities.sessionCapabilities.fork): the new
 // session holds the source's message ids (the "messageId" of its "say"/"think" steps) up to the fork point in
@@ -210,7 +212,7 @@ internal sealed class Agent
             ["protocolVersion"] = 1,
             ["agentCapabilities"] = capabilities,
             ["authMethods"] = new JsonArray(),
-            ["agentInfo"] = new JsonObject { ["name"] = "fake-agent", ["version"] = "1.0.0" }
+            ["agentInfo"] = new JsonObject { ["name"] = (string?)_scenario["agentName"] ?? "fake-agent", ["version"] = "1.0.0" }
         };
     }
 
@@ -298,8 +300,10 @@ internal sealed class Agent
         {
             foreach (var update in replay)
             {
-                if (update is not null)
-                    SendUpdate(sessionId, update.DeepClone());
+                if (update is null) continue;
+                // The loaded session holds its history, so a later fork can start at a replayed reply.
+                RecordMessageId(sessionId, update["messageId"]);
+                SendUpdate(sessionId, update.DeepClone());
             }
         }
 

@@ -8,12 +8,6 @@ Integrate Claude Code, Cursor and other ACP-compliant agents directly into the V
 
 A Visual Studio extension that hosts AI coding agents - Claude Code, Cursor, or any other [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) compliant agent - in a native chat tool window, integrating it to Visual Studio's files, editors, terminals, and permission system.
 
-<p align="center">
-  <a href="docs/screenshot.png">
-    <img src="docs/screenshot.png" alt="VsAcp in Visual Studio: agent edits shown as inline Keep/Undo diffs in the editor, with the chat window and pending-files list on the right" width="900">
-  </a>
-</p>
-
 ## Capabilities
 
 - **Chat tool window** - multiple tabs, each a persistent session restored across VS restarts
@@ -34,7 +28,7 @@ A Visual Studio extension that hosts AI coding agents - Claude Code, Cursor, or 
 VsAcp tracks the **stable ACP v1 protocol**, not v2 or any unstable proposals:
 
 - **Subagents** - no UI for agent-delegated subagent runs; subagent sessions are an unstable ACP proposal, not part of the stable schema
-- **Message-level agent rollback** - the stable protocol has no way to rewind a session to an earlier message. "Revert to here" restores local files from a shadow-git checkpoint, and both it and "Fork from here" give the agent the earlier conversation through the unstable `session/fork` where the agent advertises it (Claude Code does); for agents that don't (Cursor), the agent is re-primed with the prior conversation as context instead of truly rewinding its own session state
+- **Message-level agent rollback** - the stable protocol has no way to rewind a session to an earlier message. "Revert to here" restores local files from a shadow-git checkpoint, and both it and "Fork from here" copy the agent's session up to that point through the unstable `session/fork`, with the fork point in an extension field that Claude Code's agent reads. So they are offered only where the agent's conversation can be cut cleanly: with Claude Code, at a message that follows a finished reply (not right after a turn that was stopped or ended on a tool call); with Cursor and other agents, only at the first message, which keeps nothing
 
 Separately, two methods that *are* in the stable v1 schema aren't wired up yet:
 
@@ -51,7 +45,7 @@ Separately, two methods that *are* in the stable v1 schema aren't wired up yet:
 The built-in **Claude Code** preset (**Tools \> Options \> ACP Agent**) runs `npx @agentclientprotocol/claude-agent-acp@0.102.0 --yes` (the release VsAcp is tested against), so it needs:
 
 - **Node.js / npm** on `PATH` - `npx` fetches and runs the bridge package on demand, no separate install required
-- **The [Claude Code CLI](https://code.claude.com/docs/en/overview)** installed and signed in (`claude` on `PATH`, logged in via a Claude.ai subscription or an `ANTHROPIC_API_KEY`) - the bridge drives this CLI under the hood, so it needs its own working session
+- **The **[**Claude Code CLI**](https://code.claude.com/docs/en/overview) installed and signed in (`claude` on `PATH`, logged in via a Claude.ai subscription or an `ANTHROPIC_API_KEY`) - the bridge drives this CLI under the hood, so it needs its own working session
 
 Run `claude` once from a terminal to install dependencies and complete login before using the preset in VsAcp.
 

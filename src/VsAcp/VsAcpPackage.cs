@@ -34,13 +34,15 @@ namespace VsAcp;
 [ProvideSettingsManifest(PackageRelativeManifestFile = @"UnifiedSettings\registration.json")]
 [ProvideMenuResource("Menus.ctmenu", 1)]
 [ProvideToolWindow(typeof(VsAcpToolWindow), Style = VsDockStyle.Tabbed, Window = EnvDTE.Constants.vsWindowKindOutput)][Guid("c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f")]
-public sealed class VsAcpPackage : AsyncPackage, IVsSolutionEvents
+public sealed class VsAcpPackage : AsyncPackage, IVsSolutionEvents, IVsSolutionEvents7
 {
     private static VsAcpPackage? _instance;
 
     // Must match guidVsAcpCmdSet / cmdidOpenChat in VsAcpPackage.vsct.
     private static readonly Guid CommandSet = new("6f1d2c8a-3b4e-4a7f-9c21-5d8e0b7a4f13");
     private const int OpenChatCommandId = 0x0100;
+    private const int NextChangeCommandId = 0x0101;
+    private const int PreviousChangeCommandId = 0x0102;
 
     internal static SessionListViewModel? SessionListVM => _instance?._sessionListViewModel;
 
@@ -88,6 +90,8 @@ public sealed class VsAcpPackage : AsyncPackage, IVsSolutionEvents
             commands.AddCommand(new MenuCommand(
                 (_, _) => _ = JoinableTaskFactory.RunAsync(ShowChatSessionWindowAsync),
                 new CommandID(CommandSet, OpenChatCommandId)));
+            commands.AddCommand(new MenuCommand((_, _) => GoToChange(forward: true), new CommandID(CommandSet, NextChangeCommandId)));
+            commands.AddCommand(new MenuCommand((_, _) => GoToChange(forward: false), new CommandID(CommandSet, PreviousChangeCommandId)));
         }
 
         await LoadSettingsAsync(cancellationToken);
@@ -109,6 +113,8 @@ public sealed class VsAcpPackage : AsyncPackage, IVsSolutionEvents
                 await DeleteAgentSessionAsync(session.Id);
                 await JoinableTaskFactory.SwitchToMainThreadAsync();
                 GetTabbedChat()?.CloseTab(session);
+                // Deleted, not just closed: closing would save the chat's pending list once more.
+                if (_sessionManagers.TryGetValue(session.Id, out var pending)) pending.DeleteSavedList();
                 DisposeSessionProvider(session.Id);
             });
         };
@@ -313,7 +319,8 @@ public sealed class VsAcpPackage : AsyncPackage, IVsSolutionEvents
         var diffBroker = provider.GetRequiredService<VsAcp.Core.Abstractions.IDiffBroker>();
         var checkpointService = provider.GetRequiredService<VsAcp.Core.Abstractions.ICheckpointService>();
 
-        var diffManager = new InlineDiff.InlineDiffManager(diffBroker, this);
+        var pendingChanges = provider.GetRequiredService<VsAcp.Core.Services.PendingChanges>();
+        var diffManager = new InlineDiff.InlineDiffManager(diffBroker, pendingChanges, this);
         _sessionManagers[sessionId] = diffManager;
 
         outputListener.StepCompleted += item =>
@@ -677,6 +684,10 @@ public sealed class VsAcpPackage : AsyncPackage, IVsSolutionEvents
         var manager = _instance._sessionManagers.TryGetValue(session.Id, out var m) ? m : null;
         control.Initialize(viewModel, manager, session.Id);
 
+        // The chat's pending changes are saved with it, and listed again when it opens.
+        if (session.PersistedId is not null)
+            manager?.AttachStore(session.PersistedId);
+
         _instance._chatViewModels[session.Id] = viewModel;
 
         // Prime the auto-context chip with whatever document is open right now
@@ -789,16 +800,51 @@ public sealed class VsAcpPackage : AsyncPackage, IVsSolutionEvents
     int IVsSolutionEvents.OnBeforeCloseSolution(object pUnkReserved) => Microsoft.VisualStudio.VSConstants.S_OK;
     int IVsSolutionEvents.OnAfterCloseSolution(object pUnkReserved)
     {
-        // VS fires this for a solution RELOAD too (an external change to the .sln or a project, e.g. by the agent),
-        // followed by OnAfterOpenSolution with the same directory, and VS offers no public way to tell the two apart
-        // here. So open tabs stay as they are (their turns and agents keep running): SwitchWorkspaceAsync refreshes
-        // the list in place for the same directory and closes every tab for a different one. Only the chats without
-        // an open tab leave the list: opened with no solution, they would start in the user profile folder.
+        OnWorkspaceClosed();
+        return Microsoft.VisualStudio.VSConstants.S_OK;
+    }
+
+    /// <summary>
+    /// VS fires the close for a solution RELOAD too (an external change to the .sln or a project, e.g. by the agent),
+    /// followed by the open with the same directory, and VS offers no public way to tell the two apart here. So open
+    /// tabs stay as they are (their turns and agents keep running): SwitchWorkspaceAsync refreshes the list in place
+    /// for the same directory and closes every tab for a different one. Only the chats without an open tab leave the
+    /// list: opened with no solution, they would start in the user profile folder. A second close for the same
+    /// workspace (a folder may raise both the folder and the solution event) changes nothing.
+    /// </summary>
+    private void OnWorkspaceClosed()
+    {
+        if (_solutionDirectory is null) return;
         _previousSolutionDirectory = _solutionDirectory;
         _solutionDirectory = null;
         _sessionListViewModel?.KeepOpenSessions(IsOpenTab);
-        return Microsoft.VisualStudio.VSConstants.S_OK;
     }
+
+    // --- IVsSolutionEvents7: a folder opened with File > Open > Folder (no .sln) raises these, not OnAfterOpenSolution ---
+
+    void IVsSolutionEvents7.OnAfterOpenFolder(string folderPath)
+    {
+        _ = JoinableTaskFactory.RunAsync(async () =>
+        {
+            await JoinableTaskFactory.SwitchToMainThreadAsync();
+            // The solution's directory is the form the rest uses (with a trailing separator); the event's path is the fallback.
+            var newDir = GetSolutionDirectory()
+                ?? (string.IsNullOrEmpty(folderPath) ? null : folderPath.TrimEnd('\\', '/') + "\\");
+            Serilog.Log.Information("[Workspace] Folder opened: {Folder}", folderPath);
+            if (newDir is not null)
+                await SwitchWorkspaceAsync(newDir);
+        });
+    }
+
+    void IVsSolutionEvents7.OnAfterCloseFolder(string folderPath)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        OnWorkspaceClosed();
+    }
+
+    void IVsSolutionEvents7.OnBeforeCloseFolder(string folderPath) { }
+    void IVsSolutionEvents7.OnQueryCloseFolder(string folderPath, ref int pfCancel) { }
+    void IVsSolutionEvents7.OnAfterLoadAllDeferredProjects() { }
 
     private bool IsOpenTab(SessionInfo session) => _chatViewModels.ContainsKey(session.Id);
 
@@ -835,6 +881,37 @@ public sealed class VsAcpPackage : AsyncPackage, IVsSolutionEvents
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// Alt+. / Alt+, : moves the caret to the next or previous pending change, from the caret of the last active editor
+    /// (across files, in the pending list's order). Uses the chat that lists the current file, else the chat shown.
+    /// </summary>
+    private void GoToChange(bool forward)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        string? path = null;
+        var line = -1;
+        try
+        {
+            if (GetService(typeof(Microsoft.VisualStudio.TextManager.Interop.SVsTextManager)) is Microsoft.VisualStudio.TextManager.Interop.IVsTextManager textManager
+                && textManager.GetActiveView(0, null, out var vsView) == Microsoft.VisualStudio.VSConstants.S_OK
+                && vsView is not null
+                && (GetService(typeof(Microsoft.VisualStudio.ComponentModelHost.SComponentModel)) as Microsoft.VisualStudio.ComponentModelHost.IComponentModel)?.GetService<Microsoft.VisualStudio.Editor.IVsEditorAdaptersFactoryService>()?.GetWpfTextView(vsView) is { } view)
+            {
+                path = InlineDiff.InlineDiffTextViewListener.GetFilePath(view);
+                line = view.Caret.Position.BufferPosition.GetContainingLine().LineNumber;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Debug("[GoToChange] No active editor: {Msg}", ex.Message);
+        }
+
+        var manager = (path is not null ? InlineDiff.InlineDiffManager.GetManagerForFile(path) : null)
+            ?? (_sessionListViewModel?.SelectedSession is { } shown && _sessionManagers.TryGetValue(shown.Id, out var m) ? m : null);
+        if (manager is null || !manager.GoToAdjacent(path, line, forward))
+            Log.Debug("[GoToChange] No pending change to go to");
     }
 
     private sealed class DocumentMonitor : IVsSelectionEvents

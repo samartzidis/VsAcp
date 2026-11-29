@@ -393,17 +393,45 @@ public record CompactionCapabilities
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter<CompactionStatus>))]
+/// <summary>Open enum: a value the schema does not list reads as <see cref="Unknown"/>.</summary>
+[JsonConverter(typeof(CompactionStatusJsonConverter))]
 public enum CompactionStatus
 {
-    [JsonStringEnumMemberName("in_progress")]
     InProgress,
-    [JsonStringEnumMemberName("completed")]
     Completed,
-    [JsonStringEnumMemberName("failed")]
     Failed,
-    [JsonStringEnumMemberName("cancelled")]
-    Cancelled
+    Cancelled,
+    /// <summary>A value this schema version does not list (e.g. from a newer agent).</summary>
+    Unknown
+}
+
+public sealed class CompactionStatusJsonConverter : JsonConverter<CompactionStatus>
+{
+    public override CompactionStatus Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.String)
+            throw new JsonException("CompactionStatus must be a string.");
+        return reader.GetString() switch
+        {
+            "in_progress" => CompactionStatus.InProgress,
+            "completed" => CompactionStatus.Completed,
+            "failed" => CompactionStatus.Failed,
+            "cancelled" => CompactionStatus.Cancelled,
+            _ => CompactionStatus.Unknown
+        };
+    }
+
+    public override void Write(Utf8JsonWriter writer, CompactionStatus value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value switch
+        {
+            CompactionStatus.InProgress => "in_progress",
+            CompactionStatus.Completed => "completed",
+            CompactionStatus.Failed => "failed",
+            CompactionStatus.Cancelled => "cancelled",
+            _ => throw new JsonException($"CompactionStatus.{value} has no JSON value to write.")
+        });
+    }
 }
 
 public record CompactionSummaryChunk
@@ -1555,15 +1583,42 @@ public record NoticeCapabilities
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter<NoticeSeverity>))]
+/// <summary>Open enum: a value the schema does not list reads as <see cref="Unknown"/>.</summary>
+[JsonConverter(typeof(NoticeSeverityJsonConverter))]
 public enum NoticeSeverity
 {
-    [JsonStringEnumMemberName("info")]
     Info,
-    [JsonStringEnumMemberName("warning")]
     Warning,
-    [JsonStringEnumMemberName("error")]
-    Error
+    Error,
+    /// <summary>A value this schema version does not list (e.g. from a newer agent).</summary>
+    Unknown
+}
+
+public sealed class NoticeSeverityJsonConverter : JsonConverter<NoticeSeverity>
+{
+    public override NoticeSeverity Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.String)
+            throw new JsonException("NoticeSeverity must be a string.");
+        return reader.GetString() switch
+        {
+            "info" => NoticeSeverity.Info,
+            "warning" => NoticeSeverity.Warning,
+            "error" => NoticeSeverity.Error,
+            _ => NoticeSeverity.Unknown
+        };
+    }
+
+    public override void Write(Utf8JsonWriter writer, NoticeSeverity value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value switch
+        {
+            NoticeSeverity.Info => "info",
+            NoticeSeverity.Warning => "warning",
+            NoticeSeverity.Error => "error",
+            _ => throw new JsonException($"NoticeSeverity.{value} has no JSON value to write.")
+        });
+    }
 }
 
 public record NumberPropertySchema : ElicitationPropertySchema
@@ -2097,17 +2152,45 @@ public class SessionConfigOptionJsonConverter : JsonConverter<SessionConfigOptio
     }
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter<SessionConfigOptionCategory>))]
+/// <summary>Open enum: a value the schema does not list reads as <see cref="Unknown"/>.</summary>
+[JsonConverter(typeof(SessionConfigOptionCategoryJsonConverter))]
 public enum SessionConfigOptionCategory
 {
-    [JsonStringEnumMemberName("mode")]
     Mode,
-    [JsonStringEnumMemberName("model")]
     Model,
-    [JsonStringEnumMemberName("model_config")]
     ModelConfig,
-    [JsonStringEnumMemberName("thought_level")]
-    ThoughtLevel
+    ThoughtLevel,
+    /// <summary>A value this schema version does not list (e.g. from a newer agent).</summary>
+    Unknown
+}
+
+public sealed class SessionConfigOptionCategoryJsonConverter : JsonConverter<SessionConfigOptionCategory>
+{
+    public override SessionConfigOptionCategory Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.String)
+            throw new JsonException("SessionConfigOptionCategory must be a string.");
+        return reader.GetString() switch
+        {
+            "mode" => SessionConfigOptionCategory.Mode,
+            "model" => SessionConfigOptionCategory.Model,
+            "model_config" => SessionConfigOptionCategory.ModelConfig,
+            "thought_level" => SessionConfigOptionCategory.ThoughtLevel,
+            _ => SessionConfigOptionCategory.Unknown
+        };
+    }
+
+    public override void Write(Utf8JsonWriter writer, SessionConfigOptionCategory value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value switch
+        {
+            SessionConfigOptionCategory.Mode => "mode",
+            SessionConfigOptionCategory.Model => "model",
+            SessionConfigOptionCategory.ModelConfig => "model_config",
+            SessionConfigOptionCategory.ThoughtLevel => "thought_level",
+            _ => throw new JsonException($"SessionConfigOptionCategory.{value} has no JSON value to write.")
+        });
+    }
 }
 
 public record SessionConfigOptionsCapabilities

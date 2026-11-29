@@ -1,5 +1,6 @@
 using VsAcp.Core.Abstractions;
 using VsAcp.Core.Models;
+using VsAcp.Core.Services;
 
 namespace VsAcp.ViewModels;
 
@@ -9,8 +10,12 @@ namespace VsAcp.ViewModels;
 /// </summary>
 public class ChatMessageData
 {
-    /// <summary>The single ChatMessage -> WebView DTO mapping for the whole app.</summary>
-    public static ChatMessageData From(ChatMessage m) => new()
+    /// <summary>
+    /// The single ChatMessage -> WebView DTO mapping for the whole app. <paramref name="messages"/> is the chat's ordered
+    /// list holding <paramref name="m"/> at <paramref name="index"/>: whether Revert and Fork are offered on a message
+    /// depends on its neighbours (<see cref="CutPoints"/>).
+    /// </summary>
+    public static ChatMessageData From(ChatMessage m, IReadOnlyList<(string Id, ChatItemType Type, string? AgentMessageId)> messages, int index) => new()
     {
         Id = m.Id,
         Type = m.Type.ToString(),
@@ -27,8 +32,21 @@ public class ChatMessageData
         FileNames = m.FileNames is null ? null : new List<string>(m.FileNames),
         FolderNames = m.FolderNames is null ? null : new List<string>(m.FolderNames),
         Selections = m.Selections?.Select(s => new SelectionChip { Label = s.Label, Tooltip = s.FilePath }).ToList(),
-        CheckpointId = m.CheckpointId
+        CheckpointId = m.CheckpointId,
+        Rewind = CutPoints.At(messages, index).Kind switch
+        {
+            CutKind.Fresh => "fresh",
+            CutKind.Fork => "fork",
+            _ => "none"
+        }
     };
+
+    /// <summary>Every message of the chat's ordered list <paramref name="messages"/>.</summary>
+    public static List<ChatMessageData> FromAll(IReadOnlyList<ChatMessage> messages)
+    {
+        var shape = CutPoints.Shape(messages);
+        return messages.OrderBy(m => m.Ordinal).Select((m, i) => From(m, shape, i)).ToList();
+    }
 
     public string Id { get; init; } = "";
     public string Type { get; init; } = "";
@@ -55,6 +73,13 @@ public class ChatMessageData
     /// Populated only on user messages; carried to JS so the "Revert to here" button can pass it back.
     /// </summary>
     public string? CheckpointId { get; init; }
+
+    /// <summary>
+    /// How the agent's conversation can be cut at this message: "fresh" (nothing kept: any agent), "fork" (the agent
+    /// session is forked there: only an agent that forks at a message) or "none" (no clean cut). The page offers
+    /// "Revert to here" and "Fork from here" only where the cut works with the chat's agent.
+    /// </summary>
+    public string Rewind { get; init; } = "none";
 }
 
 public class SelectionChip

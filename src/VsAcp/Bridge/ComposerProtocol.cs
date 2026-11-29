@@ -50,6 +50,8 @@ internal sealed record FoldersDto(IReadOnlyList<FolderDto> Items, bool? Supporte
 /// exists); it can differ from the configured <c>Folders</c>.
 /// <c>Agent</c> is "claude", "cursor" or "custom" for the preset the tab's agent was started from (its logo is shown),
 /// null for a chat saved without a preset.
+/// <c>CanFork</c>: the agent forks its session at a message, so the messages whose <c>rewind</c> is "fork" offer
+/// "Revert to here" and "Fork from here".
 /// </summary>
 internal sealed record ComposerStateDto(
     bool Enabled,
@@ -72,4 +74,5 @@ internal sealed record ComposerStateDto(
     IReadOnlyList<PendingFileDto> PendingFiles,
     FoldersDto? Folders,
     IReadOnlyList<FolderDto>? ActiveFolders,
-    string? Agent);
+    string? Agent,
+    bool CanFork);

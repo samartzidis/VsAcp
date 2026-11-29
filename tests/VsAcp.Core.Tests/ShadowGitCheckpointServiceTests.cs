@@ -226,7 +226,7 @@ public sealed class ShadowGitCheckpointServiceTests : IDisposable
         Assert.NotEqual(first, copy);
         Assert.Equal(first.Substring(0, 16), copy.Substring(0, 16));
         // Still the second snapshot: the inline diff and the next incremental snapshot build on the latest one.
-        Assert.Equal("two", service.GetFileAtLatestCheckpoint(_dir.Combine("a.txt")));
+        Assert.Equal("two", System.Text.Encoding.UTF8.GetString(service.GetFileAtTurnCheckpoint(_dir.Combine("a.txt"))!));
 
         await service.DeleteCheckpointsAsync(new[] { first });
         _dir.Write("a.txt", "three");
@@ -235,6 +235,104 @@ public sealed class ShadowGitCheckpointServiceTests : IDisposable
         Assert.Equal("one", _dir.Read("a.txt"));
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.RestoreAsync(first));
     }
+
+    [Fact]
+    public async Task A_file_overwritten_with_an_older_timestamp_is_captured()
+    {
+        // Unzip, robocopy and cp -p keep the source's modified time, which can be older than the last snapshot.
+        var service = NewService();
+        _dir.Write("a.txt", "one");
+        await SnapshotAsync(service);
+        _dir.Write("a.txt", "two");
+        File.SetLastWriteTimeUtc(_dir.Combine("a.txt"), new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var second = await SnapshotAsync(service);
+
+        _dir.Write("a.txt", "three");
+        await service.RestoreAsync(second);
+
+        Assert.Equal("two", _dir.Read("a.txt"));
+    }
+
+    [Fact]
+    public async Task A_file_changed_right_after_it_was_read_is_read_again_even_with_the_same_size_and_time()
+    {
+        // Within one timestamp tick of the read (FAT and network drives count in seconds) size and time can stay the
+        // same across a write, so a record that recent is not trusted (git's "racy" rule).
+        var service = NewService();
+        _dir.Write("a.txt", "aaa");
+        await SnapshotAsync(service);
+        var modified = File.GetLastWriteTimeUtc(_dir.Combine("a.txt"));
+        _dir.Write("a.txt", "bbb");
+        File.SetLastWriteTimeUtc(_dir.Combine("a.txt"), modified);
+        var second = await SnapshotAsync(service);
+
+        _dir.Write("a.txt", "ccc");
+        await service.RestoreAsync(second);
+
+        Assert.Equal("bbb", _dir.Read("a.txt"));
+    }
+
+    [Fact]
+    public async Task An_unchanged_file_keeps_its_blob_across_snapshots()
+    {
+        var service = NewService();
+        _dir.Write("a.txt", "stable");
+        File.SetLastWriteTimeUtc(_dir.Combine("a.txt"), new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        await SnapshotAsync(service);
+        await SnapshotAsync(service);
+        var third = await SnapshotAsync(service);
+
+        _dir.Write("a.txt", "edited");
+        await service.RestoreAsync(third);
+
+        Assert.Equal("stable", _dir.Read("a.txt"));
+    }
+
+    [Fact]
+    public async Task Each_tab_compares_with_its_own_turn_checkpoint()
+    {
+        var tabA = NewService();
+        var tabB = NewService();
+        _dir.Write("a.txt", "one");
+        await SnapshotAsync(tabA);
+        _dir.Write("a.txt", "two"); // tab A's agent edits the file
+        await SnapshotAsync(tabB);  // then tab B starts a turn
+
+        Assert.Equal("one", Text(tabA.GetFileAtTurnCheckpoint(_dir.Combine("a.txt"))));
+        Assert.Equal("two", Text(tabB.GetFileAtTurnCheckpoint(_dir.Combine("a.txt"))));
+        var changes = await tabA.PreviewChangesSinceTurnCheckpointAsync();
+        Assert.Equal(new[] { _dir.Combine("a.txt") }, changes!.Modified);
+    }
+
+    [Fact]
+    public async Task Deleting_the_turn_checkpoint_leaves_nothing_to_compare_with()
+    {
+        var service = NewService();
+        _dir.Write("a.txt", "one");
+        var checkpoint = await SnapshotAsync(service);
+        Assert.Equal(checkpoint, service.TurnCheckpointId);
+
+        await service.DeleteCheckpointsAsync(new[] { checkpoint });
+
+        Assert.Null(service.TurnCheckpointId);
+        Assert.Null(service.GetFileAtTurnCheckpoint(_dir.Combine("a.txt")));
+        Assert.Null(await service.PreviewChangesSinceTurnCheckpointAsync());
+    }
+
+    [Fact]
+    public void Stored_content_reads_back_byte_for_byte()
+    {
+        var service = NewService();
+        var bytes = new byte[] { 0xEF, 0xBB, 0xBF, (byte)'h', 0xFF, 0x00, (byte)'\r', (byte)'\n' };
+
+        var id = service.StoreContent(bytes);
+
+        Assert.NotNull(id);
+        Assert.Equal(bytes, NewService().ReadContent(id!));
+        Assert.Null(service.ReadContent("0000000000000000000000000000000000000000"));
+    }
+
+    private static string Text(byte[]? bytes) => System.Text.Encoding.UTF8.GetString(Assert.IsType<byte[]>(bytes));
 
     [Fact]
     public async Task Two_tabs_on_one_workspace_keep_each_others_restore_points()

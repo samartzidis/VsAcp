@@ -108,6 +108,12 @@ public partial class ChatSessionViewModel : ObservableObject, IDisposable
     /// <summary>The extra folders sent to the agent for this tab's running session; null until the session exists.</summary>
     public IReadOnlyList<string>? ActiveAdditionalDirectories => _acpSessionLifecycle?.ActiveAdditionalDirectories;
 
+    /// <summary>
+    /// The agent can fork its session at a message (<see cref="IChatService.CanForkAtMessage"/>), so "Revert to here"
+    /// and "Fork from here" are offered past the first message. False until the agent has answered <c>initialize</c>.
+    /// </summary>
+    public bool CanForkAtMessage => _chatService?.CanForkAtMessage == true;
+
     private ExtraFoldersController? _attachedFolders;
     private Action? _foldersChangedHandler;
     private IDisposable? _foldersSubscription;
@@ -377,6 +383,7 @@ public partial class ChatSessionViewModel : ObservableObject, IDisposable
             acpSessionLifecycle.ActiveAdditionalDirectoriesChanged +=
                 () => Dispatch(() => OnPropertyChanged(nameof(ActiveAdditionalDirectories)));
 
+        chatService.CanForkAtMessageChanged += () => Dispatch(() => OnPropertyChanged(nameof(CanForkAtMessage)));
         chatService.ConfigOptionsChanged += OnConfigOptionsChanged;
         chatService.ModesChanged += OnModesChanged;
         chatService.CommandsChanged += OnCommandsChanged;
@@ -619,7 +626,8 @@ public partial class ChatSessionViewModel : ObservableObject, IDisposable
     /// <summary>
     /// Restores the workspace to the snapshot taken before the user message identified by
     /// <paramref name="checkpointId"/> (the agent's files, or every file with <paramref name="includeOther"/>),
-    /// truncates persisted chat history to the messages that preceded it, and resets the agent session.
+    /// truncates persisted chat history to the messages that preceded it, and forks the agent session at the last kept
+    /// reply (or drops it when nothing is kept). A revert the agent cannot follow changes nothing and leaves a notice.
     /// </summary>
     public async Task RevertToMessageAsync(string checkpointId, bool includeOther)
     {
@@ -627,13 +635,13 @@ public partial class ChatSessionViewModel : ObservableObject, IDisposable
 
         // Mark the tab as busy so CloseAllIdleTabs (triggered by workspace/solution events that may
         // fire when checkpoint restoration changes files on disk) does not dispose this tab's DI
-        // provider mid-revert and kill the agent process while context priming is still in flight.
+        // provider mid-revert and kill the agent process while it forks its session.
         IsBusy = true;
 
         try
         {
-            // Restore files, truncate history, reset the agent, prime context, then clear and reload the
-            // truncated history into the session.
+            // Fork the agent session, restore files, truncate history, then clear and reload the truncated history
+            // into the session.
             var reverted = await _controller.RevertAsync(checkpointId, includeOther);
 
             // Restore the reverted user message (text + dropped file attachments) into the input so the
@@ -643,10 +651,15 @@ public partial class ChatSessionViewModel : ObservableObject, IDisposable
 
             RevertCompleted?.Invoke();
         }
+        catch (ForkFailedException ex)
+        {
+            // The controller has said so in the chat; nothing was changed.
+            Serilog.Log.Warning("[Revert] Not reverted to checkpoint {Id}: {Reason}", checkpointId, ex.Message);
+        }
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "[Revert] RevertToMessageAsync failed for checkpoint {Id}", checkpointId);
-            throw;
+            _controller.AddNotice(NextElementId("err"), $"**Revert failed:** {ex.Message}");
         }
         finally
         {

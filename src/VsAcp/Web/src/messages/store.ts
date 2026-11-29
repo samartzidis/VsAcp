@@ -21,6 +21,7 @@ function sameMessage(a: ChatMessage, b: ChatMessage): boolean {
     a.language === b.language &&
     a.isStreaming === b.isStreaming &&
     a.checkpointId === b.checkpointId &&
+    a.rewind === b.rewind &&
     sameList(a.imageDataUris, b.imageDataUris) &&
     sameList(a.fileNames, b.fileNames) &&
     JSON.stringify(a.selections) === JSON.stringify(b.selections)

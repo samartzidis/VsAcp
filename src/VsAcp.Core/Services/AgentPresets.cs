@@ -13,12 +13,20 @@ public static class AgentPresets
     public const string CursorCommand = "agent";
     public const string CursorArguments = "acp";
     public const string ClaudeCodeCommand = "npx";
+
+    /// <summary>
+    /// The npm package of the Claude Code ACP agent, which is also the <c>agentInfo.name</c> it reports in its
+    /// <c>initialize</c> answer. That name is how a chat knows its agent forks at a message: the fork point is sent in
+    /// JetBrains AIR's <c>_meta.jetbrains.air.fork</c>, which claude-agent-acp reads and other agents ignore.
+    /// </summary>
+    public const string ClaudeCodeAgentName = "@agentclientprotocol/claude-agent-acp";
+
     /// <summary>
     /// The claude-agent-acp release the Claude Code preset runs, and the one the real-agent tests run. Pinned so the
     /// agent is the tested one on every machine: 0.85.0 answers "Session not found" for a forked session (a revert
     /// breaks the tab). Raise it only after running the real-agent tests on the new release.
     /// </summary>
-    public const string ClaudeCodePackage = "@agentclientprotocol/claude-agent-acp@0.102.0";
+    public const string ClaudeCodePackage = ClaudeCodeAgentName + "@0.102.0";
     public const string ClaudeCodeArguments = ClaudeCodePackage + " --yes";
 
     /// <summary>The command line a built-in preset runs; null for <see cref="Custom"/> and unknown values.</summary>

@@ -15,12 +15,32 @@
           <ButtonText>ACP Agent</ButtonText>
         </Strings>
       </Button>
+      <!-- Keyboard only (Tools > Options > Keyboard lists them as ACPAgent.NextChange / ACPAgent.PreviousChange). -->
+      <Button guid="guidVsAcpCmdSet" id="cmdidNextChange" priority="0x0101" type="Button">
+        <Parent guid="guidSHLMainMenu" id="IDG_VS_WNDO_OTRWNDWS1" />
+        <CommandFlag>CommandWellOnly</CommandFlag>
+        <Strings>
+          <ButtonText>Next Agent Change</ButtonText>
+          <CanonicalName>ACPAgent.NextChange</CanonicalName>
+        </Strings>
+      </Button>
+      <Button guid="guidVsAcpCmdSet" id="cmdidPreviousChange" priority="0x0102" type="Button">
+        <Parent guid="guidSHLMainMenu" id="IDG_VS_WNDO_OTRWNDWS1" />
+        <CommandFlag>CommandWellOnly</CommandFlag>
+        <Strings>
+          <ButtonText>Previous Agent Change</ButtonText>
+          <CanonicalName>ACPAgent.PreviousChange</CanonicalName>
+        </Strings>
+      </Button>
     </Buttons>
   </Commands>
 
   <KeyBindings>
     <!-- Ctrl+Shift+/ -->
     <KeyBinding guid="guidVsAcpCmdSet" id="cmdidOpenChat" editor="guidVSStd97" key1="VK_OEM_2" mod1="Control Shift" />
+    <!-- Alt+. and Alt+, : next / previous pending change, across files -->
+    <KeyBinding guid="guidVsAcpCmdSet" id="cmdidNextChange" editor="guidVSStd97" key1="VK_OEM_PERIOD" mod1="Alt" />
+    <KeyBinding guid="guidVsAcpCmdSet" id="cmdidPreviousChange" editor="guidVSStd97" key1="VK_OEM_COMMA" mod1="Alt" />
   </KeyBindings>
 
   <Symbols>
@@ -30,6 +50,8 @@
     <!-- Must match VsAcpPackage.CommandSet / OpenChatCommandId. -->
     <GuidSymbol name="guidVsAcpCmdSet" value="{6f1d2c8a-3b4e-4a7f-9c21-5d8e0b7a4f13}">
       <IDSymbol name="cmdidOpenChat" value="0x0100" />
+      <IDSymbol name="cmdidNextChange" value="0x0101" />
+      <IDSymbol name="cmdidPreviousChange" value="0x0102" />
     </GuidSymbol>
   </Symbols>
 </CommandTable>

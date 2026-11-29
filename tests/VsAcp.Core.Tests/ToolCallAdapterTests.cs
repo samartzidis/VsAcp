@@ -608,8 +608,8 @@ public sealed class ToolCallAdapterTests : IDisposable
     {
         public Dictionary<string, string> Originals { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-        public string? GetFileAtLatestCheckpoint(string absolutePath) =>
-            Originals.TryGetValue(absolutePath, out var text) ? text : null;
+        public byte[]? GetFileAtTurnCheckpoint(string absolutePath) =>
+            Originals.TryGetValue(absolutePath, out var text) ? System.Text.Encoding.UTF8.GetBytes(text) : null;
 
         /// <summary>Absolute paths the checkpoint proves did not exist yet.</summary>
         public HashSet<string> Absent { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -619,13 +619,17 @@ public sealed class ToolCallAdapterTests : IDisposable
 
         public int ScanCount;
 
-        public bool WasAbsentAtLatestCheckpoint(string absolutePath) => Absent.Contains(absolutePath);
+        public bool WasAbsentAtTurnCheckpoint(string absolutePath) => Absent.Contains(absolutePath);
 
-        public Task<RestorePreview?> PreviewChangesSinceLatestCheckpointAsync(CancellationToken ct = default)
+        public Task<RestorePreview?> PreviewChangesSinceTurnCheckpointAsync(CancellationToken ct = default)
         {
             Interlocked.Increment(ref ScanCount);
             return Task.FromResult(Scan);
         }
+
+        public string? TurnCheckpointId => "turn";
+        public string? StoreContent(byte[] content) => null;
+        public byte[]? ReadContent(string id) => null;
 
         public Task<string?> CreateCheckpointAsync(CancellationToken ct = default) => Task.FromResult<string?>(null);
         public Task<RestoreResult> RestoreAsync(string checkpointId, IReadOnlyCollection<string>? onlyPaths = null, CancellationToken ct = default) =>

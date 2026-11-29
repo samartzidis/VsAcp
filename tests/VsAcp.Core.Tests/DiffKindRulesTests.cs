@@ -108,7 +108,7 @@ public class DiffKindRulesTests
         using var dir = new TempDirectory();
         dir.Write("a.txt", "agent version");
 
-        DiffKindRules.RestoreOriginal(DiffKind.Modified, dir.Combine("a.txt"), "original");
+        DiffKindRules.RestoreOriginal(DiffKind.Modified, dir.Combine("a.txt"), FileText.FromText("original"));
 
         Assert.Equal("original", dir.Read("a.txt"));
     }
@@ -119,7 +119,7 @@ public class DiffKindRulesTests
         using var dir = new TempDirectory();
         dir.Write("new.txt", "agent made this");
 
-        DiffKindRules.RestoreOriginal(DiffKind.Added, dir.Combine("new.txt"), "");
+        DiffKindRules.RestoreOriginal(DiffKind.Added, dir.Combine("new.txt"), FileText.FromText(""));
 
         Assert.False(dir.Exists("new.txt"));
     }
@@ -129,7 +129,7 @@ public class DiffKindRulesTests
     {
         using var dir = new TempDirectory();
 
-        DiffKindRules.RestoreOriginal(DiffKind.Added, dir.Combine("never.txt"), "");
+        DiffKindRules.RestoreOriginal(DiffKind.Added, dir.Combine("never.txt"), FileText.FromText(""));
 
         Assert.False(dir.Exists("never.txt"));
     }
@@ -139,7 +139,7 @@ public class DiffKindRulesTests
     {
         using var dir = new TempDirectory();
 
-        DiffKindRules.RestoreOriginal(DiffKind.Deleted, dir.Combine("a.txt"), "was here");
+        DiffKindRules.RestoreOriginal(DiffKind.Deleted, dir.Combine("a.txt"), FileText.FromText("was here"));
 
         Assert.Equal("was here", dir.Read("a.txt"));
     }
@@ -149,7 +149,7 @@ public class DiffKindRulesTests
     {
         using var dir = new TempDirectory();
 
-        DiffKindRules.RestoreOriginal(DiffKind.Deleted, dir.Combine(@"gone\deeper\a.txt"), "was here");
+        DiffKindRules.RestoreOriginal(DiffKind.Deleted, dir.Combine(@"gone\deeper\a.txt"), FileText.FromText("was here"));
 
         Assert.Equal("was here", dir.Read(@"gone\deeper\a.txt"));
     }

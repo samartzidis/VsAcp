@@ -47,10 +47,17 @@ public sealed class ChatSessionProjector : IDisposable
         if (type == "ready") PushSnapshot();
     }
 
-    private void PushSnapshot() => _webView.LoadMessages(_session.Messages.Select(ChatMessageData.From));
+    private void PushSnapshot() => _webView.LoadMessages(ChatMessageData.FromAll(_session.Messages));
 
+    // A new message's Revert / Fork depends only on what came before it; a reply's may change when the turn goes on,
+    // which the end-of-turn sync corrects (a fork is refused while a turn runs anyway).
     private void OnMessageAdded(ChatMessage m)
-        => _webView.AddMessage(ChatMessageData.From(m));
+    {
+        var messages = _session.Messages;
+        var shape = Core.Services.CutPoints.Shape(messages);
+        var index = shape.FindIndex(x => x.Id == m.Id);
+        _webView.AddMessage(ChatMessageData.From(m, shape, index));
+    }
 
     private void OnContentUpdated(string id, string content)
         => _webView.UpdateContent(id, content);
@@ -68,7 +75,7 @@ public sealed class ChatSessionProjector : IDisposable
         => _webView.ClearMessages();
 
     private void OnRestored(IReadOnlyList<ChatMessage> messages)
-        => _webView.LoadMessages(messages.Select(ChatMessageData.From));
+        => _webView.LoadMessages(ChatMessageData.FromAll(messages));
 
     // The event is an Action, so the handler cannot be async; ResyncAsync catches everything itself, which
     // makes dropping its task safe (an exception thrown by a RenderFailed subscriber is logged, not fatal).
@@ -78,7 +85,7 @@ public sealed class ChatSessionProjector : IDisposable
     {
         try
         {
-            if (await _webView.SyncMessagesAsync(messages.Select(ChatMessageData.From)))
+            if (await _webView.SyncMessagesAsync(ChatMessageData.FromAll(messages)))
                 return;
         }
         catch (Exception ex)

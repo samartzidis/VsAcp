@@ -655,6 +655,7 @@ public class IdeToolsTests
     static object Agent(bool http, bool loadSession = false, object? sessionCapabilities = null) => new
     {
         agentCapabilities = new { loadSession, mcpCapabilities = new { http, sse = false }, sessionCapabilities = sessionCapabilities ?? new { } },
+        agentName = VsAcp.Core.Services.AgentPresets.ClaudeCodeAgentName,
         turns = new[] { new { steps = new object[] { new { say = "ok", messageId = "m-ok" } } } }
     };
 

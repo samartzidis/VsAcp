@@ -12,6 +12,9 @@ public class ForkFlowTests
 {
     private static object CanFork() => new { loadSession = false, sessionCapabilities = new { fork = new { }, close = new { } } };
 
+    // An agent that forks its session at a message, as claude-agent-acp does.
+    private static object Forking() => new { agentCapabilities = CanFork(), agentName = AgentPresets.ClaudeCodeAgentName, turns = Turns() };
+
     // Like claude-agent-acp, every reply carries the agent's message id.
     private static object[] Turns() => new object[]
     {
@@ -60,11 +63,20 @@ public class ForkFlowTests
         Conversation(fork.Messages.Select(m => ((ChatItemType)Enum.Parse(typeof(ChatItemType), m.ItemType), (string?)m.Content)));
 
     // What the host does with a fork: a new tab on the same workspace and store opens the new chat, and its agent is
-    // primed before the first send.
+    // primed before the first send. Its agent loads the copied session, which holds the copied replies.
     private static async Task<ChatHarness> OpenForkAsync(ChatHarness source, ForkResult fork)
     {
         var tab = await ChatHarness.CreateAsync(
-            new { agentCapabilities = new { loadSession = true }, turns = Turns() },
+            new
+            {
+                agentCapabilities = new { loadSession = true, sessionCapabilities = new { fork = new { }, close = new { } } },
+                agentName = AgentPresets.ClaudeCodeAgentName,
+                replayOnLoad = fork.Messages
+                    .Where(m => m.AgentMessageId is not null)
+                    .Select(m => (object)new { sessionUpdate = "agent_message_chunk", messageId = m.AgentMessageId, content = new { type = "text", text = m.Content } })
+                    .ToArray(),
+                turns = Turns()
+            },
             o => o.WorkingDirectory = source.Workspace,
             sessionId: fork.Entry.Id);
         await tab.OpenStoredChatAsync();
@@ -75,7 +87,7 @@ public class ForkFlowTests
     [Fact]
     public async Task A_fork_from_a_reply_copies_the_agent_session_and_the_new_tab_resumes_it_while_the_source_carries_on()
     {
-        using var a = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), turns = Turns() });
+        using var a = await ChatHarness.CreateAsync(Forking());
         await a.SendAsync("one");
         await a.SendAsync("two");
 
@@ -107,7 +119,6 @@ public class ForkFlowTests
         var prompt = Assert.Single(b.PromptTexts());
         Assert.StartsWith("[This conversation was forked from another chat", prompt);
         Assert.EndsWith("four", prompt);
-        Assert.DoesNotContain("<prior_conversation_context>", prompt);
         Assert.Equal(new[] { "one", "wrote one", "four", "ok" }, Conversation(b));
         Assert.Equal(new[] { "one", "wrote one", "two", "wrote two", "three", "ok" }, Conversation(a));
     }
@@ -115,7 +126,7 @@ public class ForkFlowTests
     [Fact]
     public async Task A_fork_from_a_user_message_keeps_what_came_before_and_hands_the_message_back_as_a_draft()
     {
-        using var a = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), turns = Turns() });
+        using var a = await ChatHarness.CreateAsync(Forking());
         await a.SendAsync("one");
         await a.SendAsync("two");
 
@@ -128,52 +139,62 @@ public class ForkFlowTests
     }
 
     [Fact]
-    public async Task A_fork_from_a_reply_in_the_middle_of_a_turn_gives_the_new_tab_the_conversation_as_text()
+    public async Task A_fork_from_a_reply_in_the_middle_of_a_turn_is_refused_and_makes_no_chat()
     {
-        using var a = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), turns = Turns() });
+        // The reply's agent message can also carry the tool call after it: a fork there would cut that call from its result.
+        using var a = await ChatHarness.CreateAsync(Forking());
         await a.SendAsync("mid");
 
-        var fork = await a.Controller.ForkAsync(IdOf(a, ChatItemType.Assistant, "looking"));
+        await Assert.ThrowsAsync<ForkFailedException>(() => a.Controller.ForkAsync(IdOf(a, ChatItemType.Assistant, "looking")));
+
+        Assert.Empty(a.Received("session/fork"));
+        Assert.Single(await a.Store.GetSessionIndexAsync());
+    }
+
+    [Fact]
+    public async Task A_fork_the_agent_refuses_makes_no_chat()
+    {
+        using var a = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), agentName = AgentPresets.ClaudeCodeAgentName, failFork = true, turns = Turns() });
+        await a.SendAsync("one");
+
+        var refused = await Assert.ThrowsAsync<ForkFailedException>(() => a.Controller.ForkAsync(IdOf(a, ChatItemType.Assistant, "wrote one")));
+
+        Assert.Contains("Fork failed", refused.Message);
+        Assert.Single(await a.Store.GetSessionIndexAsync());
+    }
+
+    [Theory]
+    [InlineData(false, null)]          // Cursor: no session/fork at all
+    [InlineData(true, "fake-agent")]   // advertises fork, but nothing says it reads the fork point
+    public async Task An_agent_that_cannot_fork_at_a_message_is_forked_only_from_the_first_message(bool advertisesFork, string? agentName)
+    {
+        using var a = await ChatHarness.CreateAsync(new
+        {
+            agentCapabilities = advertisesFork ? CanFork() : (object)new { loadSession = false },
+            agentName,
+            turns = Turns()
+        });
+        await a.SendAsync("one");
+        await a.SendAsync("two");
+
+        await Assert.ThrowsAsync<ForkFailedException>(() => a.Controller.ForkAsync(IdOf(a, ChatItemType.Assistant, "wrote one")));
+        await Assert.ThrowsAsync<ForkFailedException>(() => a.Controller.ForkAsync(IdOf(a, ChatItemType.User, "two")));
+        Assert.Single(await a.Store.GetSessionIndexAsync());
+
+        // The first message keeps nothing: the new chat starts a new agent session, with that message as its draft.
+        var fork = await a.Controller.ForkAsync(IdOf(a, ChatItemType.User, "one"));
 
         Assert.Empty(a.Received("session/fork"));
         Assert.False(fork.AgentForked);
         Assert.Null(fork.Entry.AcpSessionId);
-        Assert.Equal(new[] { "mid", "looking" }, Conversation(fork));
-
-        using var b = await OpenForkAsync(a, fork);
-        await b.SendAsync("next");
-
-        Assert.Empty(b.Received("session/load"));
-        var prompt = Assert.Single(b.PromptTexts());
-        Assert.StartsWith("[Continuing a conversation forked from another chat", prompt);
-        Assert.Contains("NOT rolled back", prompt);
-        Assert.Contains("[Assistant]: looking", prompt);
-        Assert.DoesNotContain("done", prompt);
-        Assert.EndsWith("My next request:" + Environment.NewLine + "next", prompt);
-    }
-
-    [Fact]
-    public async Task A_fork_on_an_agent_that_cannot_fork_gives_the_new_tab_the_conversation_as_text()
-    {
-        using var a = await ChatHarness.CreateAsync(new { turns = Turns() });
-        await a.SendAsync("one");
-
-        var fork = await a.Controller.ForkAsync(IdOf(a, ChatItemType.Assistant, "wrote one"));
-
-        Assert.Empty(a.Received("session/fork"));
-        Assert.False(fork.AgentForked);
-
-        using var b = await OpenForkAsync(a, fork);
-        await b.SendAsync("next");
-
-        Assert.Contains("<prior_conversation_context>", Assert.Single(b.PromptTexts()));
-        Assert.Single(b.Received("session/new"));
+        Assert.Empty(fork.Messages);
+        Assert.Equal("one", fork.Draft?.Content);
     }
 
     [Fact]
     public async Task The_new_tab_reverts_to_its_copied_checkpoints_after_the_source_deleted_the_originals()
     {
-        using var a = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), turns = Turns() });
+        using var a = await ChatHarness.CreateAsync(Forking());
         a.WriteFile("a.txt", "orig");
         await a.SendAsync("one");
         await a.SendAsync("two");
@@ -200,7 +221,7 @@ public class ForkFlowTests
     [Fact]
     public async Task A_fork_request_for_a_message_of_another_chat_changes_nothing()
     {
-        using var a = await ChatHarness.CreateAsync(new { agentCapabilities = CanFork(), turns = Turns() });
+        using var a = await ChatHarness.CreateAsync(Forking());
         await a.SendAsync("one");
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => a.Controller.ForkAsync("not-a-message-here"));

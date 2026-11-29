@@ -10,6 +10,7 @@ using VsAcp.Core.Models;
 using AcpProtocol;
 using VsAcp.Core.Configuration;
 using VsAcp.Core.IdeTools;
+using VsAcp.Core.Services;
 
 namespace VsAcp.Core.Acp;
 
@@ -37,12 +38,12 @@ public sealed class AcpSessionService : IChatService, IAcpSessionLifecycle, IDis
     // The IDE tools were withheld from this agent process because it takes no HTTP MCP servers (logged once).
     bool _ideToolsWithheldLogged;
 
-    // Context block injected into the next user prompt after a revert. We can't
-    // inject it as a separate silent turn because Cursor's agent filters out
-    // meta/orchestration turns from its session memory across subsequent turns.
-    // Prepending to a real user turn ensures the agent treats it as part of
-    // genuine user input that it cannot drop.
-    string? _pendingContextPrefix;
+    // The note a chat forked from another one gives its agent with the first message (PrimeForkNote): the workspace
+    // files were not rolled back with the conversation. Prepended to a real user turn, so it reaches the agent with it.
+    string? _pendingForkNote;
+
+    // initialize's agentInfo.name: with the fork capability, it says the agent reads the fork point (CanForkAtMessage).
+    string? _agentName;
 
     // The prompt request of the current (or last) turn, and the check started by Stop that kills an agent which
     // never ends the stopped turn; the next message waits for that check so it reaches a working agent.
@@ -128,15 +129,13 @@ public sealed class AcpSessionService : IChatService, IAcpSessionLifecycle, IDis
                 if (cancellationToken.IsCancellationRequested)
                     return;
 
-                // If a revert primed prior-conversation context, prepend it to the user's message so it travels
-                // in the same turn the agent cannot filter out. Taken only here, where the prompt really goes
+                // A forked chat's note goes with its first message. Taken only here, where the prompt really goes
                 // out, so a send stopped earlier (e.g. while the agent was starting) leaves it for the next one.
                 var effectiveUserMessage = userMessage;
-                if (Interlocked.Exchange(ref _pendingContextPrefix, null) is { } prefix)
+                if (Interlocked.Exchange(ref _pendingForkNote, null) is { } note)
                 {
-                    _logger.LogInformation("SendMessageAsync: prepending pending context prefix ({Length} chars) to user message",
-                        prefix.Length);
-                    effectiveUserMessage = prefix + userMessage;
+                    _logger.LogInformation("SendMessageAsync: prepending the forked-chat note to the user message");
+                    effectiveUserMessage = note + userMessage;
                 }
 
                 var promptBlocks = BuildPromptBlocks(effectiveUserMessage, images, filePaths, folderPaths, selections,
@@ -288,14 +287,18 @@ public sealed class AcpSessionService : IChatService, IAcpSessionLifecycle, IDis
         return title == "Forked session" ? "" : title;
     }
 
-    public async Task<string?> TryForkSessionAsync(string agentMessageId, CancellationToken cancellationToken = default)
+    public bool CanForkAtMessage => CanFork && _agentName == AgentPresets.ClaudeCodeAgentName;
+
+    public event Action? CanForkAtMessageChanged;
+
+    public async Task<string> ForkSessionAsync(string agentMessageId, CancellationToken cancellationToken = default)
     {
+        await EnsureAgentForForkAsync(cancellationToken);
         // Behind the init lock: a session still being loaded (a tab just reopened) is forked once it is there.
         await _initLock.WaitAsync(cancellationToken);
         try
         {
-            if (await ForkAsync(agentMessageId, cancellationToken) is not (var connection, var sourceId, var response, var additionalDirectories))
-                return null;
+            var (connection, sourceId, response, additionalDirectories) = await ForkAsync(agentMessageId, cancellationToken);
 
             _sessionUpdateAdapter.IgnoreSession(sourceId);
             if (_agentCapabilities?.SessionCapabilities?.Close is not null)
@@ -315,13 +318,13 @@ public sealed class AcpSessionService : IChatService, IAcpSessionLifecycle, IDis
         }
     }
 
-    public async Task<string?> TryForkSessionForOtherChatAsync(string agentMessageId, CancellationToken cancellationToken = default)
+    public async Task<string> ForkSessionForOtherChatAsync(string agentMessageId, CancellationToken cancellationToken = default)
     {
+        await EnsureAgentForForkAsync(cancellationToken);
         await _initLock.WaitAsync(cancellationToken);
         try
         {
-            if (await ForkAsync(agentMessageId, cancellationToken) is not (var connection, var sourceId, var response, _))
-                return null;
+            var (connection, sourceId, response, _) = await ForkAsync(agentMessageId, cancellationToken);
 
             // The copy belongs to the other chat: nothing it sends here is shown, and once it is closed the other
             // chat's agent process is the only one holding it (awaited, so that one loads it after the close).
@@ -338,14 +341,34 @@ public sealed class AcpSessionService : IChatService, IAcpSessionLifecycle, IDis
         }
     }
 
-    // session/fork of the current session, behind _initLock. Null when the agent cannot fork or the fork failed.
-    async Task<(ClientSideConnection Connection, string SourceId, ForkSessionResponse Response, string[]? AdditionalDirectories)?> ForkAsync(
+    // A fork needs the chat's agent session live: an agent that is not running (Stop killed it, or it crashed) is
+    // started and its session loaded first, as the next message would do.
+    async Task EnsureAgentForForkAsync(CancellationToken cancellationToken)
+    {
+        if (_sessionId is null)
+            throw new ForkFailedException("The agent has no session to fork.");
+        try
+        {
+            await EnsureInitializedAsync(cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("The agent could not be started for a fork: {Error}", ex.Message);
+            throw new ForkFailedException($"The agent could not be started: {AcpErrorText.Describe(ex)}");
+        }
+    }
+
+    // session/fork of the current session, behind _initLock. Throws ForkFailedException when the agent cannot fork
+    // here or the fork failed; the current session is then unchanged.
+    async Task<(ClientSideConnection Connection, string SourceId, ForkSessionResponse Response, string[]? AdditionalDirectories)> ForkAsync(
         string agentMessageId, CancellationToken cancellationToken)
     {
+        if (!CanForkAtMessage)
+            throw new ForkFailedException("The agent cannot fork its session at a message.");
         var connection = _connection;
         var sourceId = _sessionId;
-        if (connection is null || !_connectionReady || !_processHost.IsRunning || sourceId is null || !CanFork)
-            return null;
+        if (connection is null || !_connectionReady || !_processHost.IsRunning || sourceId is null)
+            throw new ForkFailedException("The agent has no session to fork.");
 
         var additionalDirectories = ResolveAdditionalDirectories(_agentCapabilities!);
         var request = new ForkSessionRequest
@@ -368,16 +391,18 @@ public sealed class AcpSessionService : IChatService, IAcpSessionLifecycle, IDis
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            // E.g. the message is from an earlier agent session (before a revert the agent could not fork).
+            // E.g. the message is from an earlier agent session (the saved one could not be loaded), or the agent is wedged.
             _logger.LogWarning("session/fork of {SessionId} at {MessageId} failed: {Error}", sourceId, agentMessageId, ex.Message);
-            return null;
+            throw new ForkFailedException(timeout.IsCancellationRequested
+                ? $"The agent did not fork its session within {_options.Value.NewSessionOnRunningAgentTimeout.TotalSeconds:0} s."
+                : $"The agent could not fork its session: {AcpErrorText.Describe(ex)}");
         }
     }
 
     void ForgetSession()
     {
         _sessionId = null;
-        _pendingContextPrefix = null;
+        _pendingForkNote = null;
         // A new agent session may reuse compaction ids; stale finished entries would swallow them.
         _sessionUpdateAdapter.ResetCompactions();
 
@@ -390,92 +415,9 @@ public sealed class AcpSessionService : IChatService, IAcpSessionLifecycle, IDis
 
     public void PrimeForkNote()
     {
-        _pendingContextPrefix = "[This conversation was forked from another chat at this point. The workspace files were not rolled back with it: they are as the other chat and I have left them, so they may differ from what earlier messages describe. Read a file again before relying on what an earlier message says about it.]"
+        _pendingForkNote = "[This conversation was forked from another chat at this point. The workspace files were not rolled back with it: they are as the other chat and I have left them, so they may differ from what earlier messages describe. Read a file again before relying on what an earlier message says about it.]"
             + Environment.NewLine + Environment.NewLine + "My next request:" + Environment.NewLine;
         _logger.LogInformation("PrimeForkNote: primed the forked-chat note");
-    }
-
-    public Task InitializeWithContextAsync(IReadOnlyList<PersistedMessage> messages, PriorContextOrigin origin = PriorContextOrigin.Revert,
-        CancellationToken cancellationToken = default)
-    {
-        if (messages.Count == 0)
-        {
-            _pendingContextPrefix = null;
-            return Task.CompletedTask;
-        }
-
-        var sb = new StringBuilder();
-        sb.AppendLine(origin == PriorContextOrigin.Fork
-            ? "[Continuing a conversation forked from another chat. Everything below - my messages, your responses, your tool calls and their results, and your reasoning - already happened between us before this point. The workspace files were NOT rolled back to this point: they are as the other chat and I have left them, so they may differ from what is described below; read a file again before relying on it. Treat this block as our established shared memory: do not re-execute any actions or repeat file edits described below. After this prior-context block, my actual next request follows.]"
-            : "[Continuing from a prior conversation in this same chat. Everything below - my messages, your responses, your tool calls and their results, and your reasoning - already happened between us before this point. The workspace files have been restored to the state they were in at this point in the conversation, so any file edits you previously made and that are referenced below have been UNDONE on disk. Treat this block as our established shared memory: do not re-execute any actions or repeat file edits described below. After this prior-context block, my actual next request follows.]");
-        sb.AppendLine();
-        sb.AppendLine("<prior_conversation_context>");
-
-        int included = 0;
-        foreach (var msg in messages)
-        {
-            switch (msg.ItemType)
-            {
-                case "User":
-                    if (!string.IsNullOrWhiteSpace(msg.Content) || msg.Selections is { Count: > 0 })
-                    {
-                        sb.AppendLine($"[User]: {msg.Content}");
-                        if (msg.Selections is not null)
-                        {
-                            foreach (var s in msg.Selections)
-                                sb.AppendLine(FormatSelection(s));
-                        }
-                        included++;
-                    }
-                    break;
-
-                case "Assistant":
-                    if (!string.IsNullOrWhiteSpace(msg.Content))
-                    {
-                        sb.AppendLine($"[Assistant]: {msg.Content}");
-                        included++;
-                    }
-                    break;
-
-                case "Thinking":
-                    if (!string.IsNullOrWhiteSpace(msg.Content))
-                    {
-                        sb.AppendLine($"[Assistant thinking]: {msg.Content}");
-                        included++;
-                    }
-                    break;
-
-                case "ToolStep":
-                    var toolLabel = !string.IsNullOrWhiteSpace(msg.Title) ? msg.Title
-                                  : !string.IsNullOrWhiteSpace(msg.ToolName) ? msg.ToolName
-                                  : "tool";
-                    sb.Append($"[Tool call - {toolLabel}");
-                    if (!string.IsNullOrWhiteSpace(msg.StatusText) && msg.StatusText != "Success")
-                        sb.Append($" ({msg.StatusText})");
-                    sb.AppendLine("]");
-                    if (!string.IsNullOrWhiteSpace(msg.Body))
-                        sb.AppendLine(msg.Body);
-                    included++;
-                    break;
-
-                // Notices are transient and never persisted; a compaction summary describes the agent's old
-                // session, while this prefix already carries the full visible history.
-                case "Notice":
-                case "Compaction":
-                    break;
-            }
-        }
-
-        sb.AppendLine("</prior_conversation_context>");
-        sb.AppendLine();
-        sb.AppendLine("My next request:");
-
-        var prefix = sb.ToString();
-        _logger.LogInformation("InitializeWithContextAsync: primed pending context prefix ({Length} chars, {Included}/{Total} messages included)",
-            prefix.Length, included, messages.Count);
-        _pendingContextPrefix = prefix;
-
-        return Task.CompletedTask;
     }
 
     public string SerializeHistory()
@@ -671,10 +613,12 @@ public sealed class AcpSessionService : IChatService, IAcpSessionLifecycle, IDis
             }, cancellationToken);
 
             _agentCapabilities = initResponse.AgentCapabilities;
+            _agentName = initResponse.AgentInfo?.Name;
             _ideToolsWithheldLogged = false;
             _connectionReady = true;
-            _logger.LogInformation("Agent initialized: {Name} v{Version}",
-                initResponse.AgentInfo?.Name, initResponse.AgentInfo?.Version);
+            _logger.LogInformation("Agent initialized: {Name} v{Version}; forks at a message: {CanFork}",
+                initResponse.AgentInfo?.Name, initResponse.AgentInfo?.Version, CanForkAtMessage);
+            CanForkAtMessageChanged?.Invoke();
 
             try
             {

@@ -122,6 +122,8 @@ export interface ComposerState {
   activeFolders: SharedFolder[] | null;
   /** The preset this tab's agent was started from (its logo is shown in the toolbar); null for a chat saved without one. */
   agent: 'claude' | 'cursor' | 'custom' | null;
+  /** The agent forks its session at a message, so messages whose `rewind` is 'fork' offer Revert and Fork. */
+  canFork: boolean;
 }
 
 export type AttachmentKind = 'image' | 'file' | 'folder' | 'selection';
@@ -156,7 +158,14 @@ export interface ChatMessage {
   selections: SelectionRef[] | null;
   /** Workspace snapshot taken before this user message; enables "Revert to here". */
   checkpointId: string | null;
+  /**
+   * How the agent's conversation can be cut here (before a user message, after a reply): 'fresh' (nothing kept, any
+   * agent), 'fork' (the agent session is forked there, see `canFork`) or 'none' (no clean cut: no Revert or Fork).
+   */
+  rewind: Rewind;
 }
+
+export type Rewind = 'none' | 'fresh' | 'fork';
 
 // ---- banners: one prompt at a time between the message list and the composer ----
 
@@ -369,4 +378,5 @@ export const emptyComposerState: ComposerState = {
   folders: null,
   activeFolders: null,
   agent: null,
+  canFork: false,
 };

@@ -1,12 +1,9 @@
 using System.Collections.Concurrent;
-using System.ComponentModel.Composition;
-using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Editor;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Text.Editor;
 using Microsoft.VisualStudio.ComponentModelHost;
-using Microsoft.VisualStudio.TextManager.Interop;
 using VsAcp.Core.Abstractions;
 using VsAcp.Core.Services;
 
@@ -15,6 +12,10 @@ namespace VsAcp.InlineDiff;
 /// <summary>One row of the pending-changes list.</summary>
 internal sealed record PendingFile(string FilePath, DiffKind Kind, int Added, int Removed, DiffSource Source);
 
+/// <summary>
+/// The Visual Studio half of one chat's pending-changes list: the editor adornments of the files in it, and the list's
+/// Keep / Undo / open actions. What is pending (and its saving across restarts) is Core's <see cref="PendingChanges"/>.
+/// </summary>
 internal sealed class InlineDiffManager : IDisposable
 {
     static readonly ConcurrentDictionary<string, InlineDiffManager> _fileRegistry =
@@ -24,26 +25,83 @@ internal sealed class InlineDiffManager : IDisposable
         _fileRegistry.TryGetValue(filePath, out var mgr) ? mgr : null;
 
     readonly IDiffBroker _diffBroker;
+    readonly PendingChanges _pending;
     readonly AsyncPackage _package;
-    readonly ConcurrentDictionary<string, InlineDiffSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Raised when the set of pending files, or the line counts of one of them, changes.</summary>
     internal event Action? PendingChanged;
 
-    internal int PendingCount => _sessions.Count;
+    internal int PendingCount => _pending.Count;
 
     /// <summary>The files with a pending change (modified, created or deleted), ordered by path.</summary>
     internal IReadOnlyList<PendingFile> PendingFiles() =>
-        _sessions.Values
-            .OrderBy(s => s.FilePath, StringComparer.OrdinalIgnoreCase)
-            .Select(s => new PendingFile(s.FilePath, s.Kind, s.AddedLines, s.RemovedLines, s.Source))
+        _pending.All()
+            .Select(c => new PendingFile(c.FilePath, c.Kind, c.AddedLines, c.RemovedLines, c.Source))
             .ToList();
 
-    /// <summary>Keeps one file's changes (the list's per-file Keep): drops the session and the editor adornment.</summary>
+    public InlineDiffManager(IDiffBroker diffBroker, PendingChanges pending, AsyncPackage package)
+    {
+        _diffBroker = diffBroker;
+        _pending = pending;
+        _package = package;
+        _diffBroker.DiffCompleted += OnDiffCompleted;
+    }
+
+    /// <summary>
+    /// Saves the list as chat <paramref name="chatId"/>'s from now on and lists again what it had pending when it was
+    /// last saved (compared with the disk now), with adornments in the editors that are open.
+    /// </summary>
+    internal void AttachStore(string chatId)
+    {
+        UiThread.Post("InlineDiff restore", async () =>
+        {
+            // The reading runs on the thread pool; the editors are decorated back on the UI thread.
+            var listed = await _pending.AttachStoreAsync(chatId);
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            if (listed.Count == 0) return;
+            Log($"Listed again from the saved list: {listed.Count} file(s)");
+            foreach (var path in listed)
+            {
+                if (_pending.Get(path) is not { } change) continue;
+                Register(change);
+                AttachAdornmentIfOpen(path);
+            }
+            RaisePendingCountChanged();
+        });
+    }
+
+    /// <summary>
+    /// Shows the next (<paramref name="forward"/>) or previous pending change from the caret at <paramref name="line"/>
+    /// of <paramref name="filePath"/> (see <see cref="HunkNavigation"/>): opens its file with the inline diff, puts the
+    /// caret on the change and centres it. Returns false when there is nothing to go to.
+    /// </summary>
+    internal bool GoToAdjacent(string? filePath, int line, bool forward)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        if (HunkNavigation.Adjacent(_pending.All(), filePath, line, forward) is not { } target) return false;
+
+        VsShellUtilities.OpenDocument(_package, target.Change.FilePath, Guid.Empty, out _, out _, out IVsWindowFrame? frame);
+        frame?.Show();
+        if (GetWpfTextView(frame) is not { } view) return false;
+        InlineDiffAdornment.Attach(view, target.Change, this);
+
+        var snapshot = view.TextSnapshot;
+        var lineNumber = Math.Max(0, Math.Min(target.Hunk.NewStart, snapshot.LineCount - 1));
+        var start = snapshot.GetLineFromLineNumber(lineNumber).Start;
+        view.Caret.MoveTo(start);
+        view.ViewScroller.EnsureSpanVisible(new Microsoft.VisualStudio.Text.SnapshotSpan(start, 0), EnsureSpanVisibleOptions.AlwaysCenter);
+        view.VisualElement.Focus();
+        return true;
+    }
+
+    /// <summary>The chat was deleted: its pending list is no longer saved, and the saved one is deleted.</summary>
+    internal void DeleteSavedList() => _pending.DeleteStore();
+
+    /// <summary>Keeps one file's changes (the list's per-file Keep): drops it and the editor adornment.</summary>
     internal void KeepFile(string filePath)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
-        if (!_sessions.ContainsKey(filePath)) return;
+        if (_pending.Get(filePath) is null) return;
         KeepSession(filePath);
         DetachAdornment(filePath);
     }
@@ -52,24 +110,25 @@ internal sealed class InlineDiffManager : IDisposable
     /// Undoes one file's change (the list's per-file Undo): a created file is deleted (and its editor closed), a
     /// deleted file is recreated, a modified one gets its original back. A modified file that is open is undone as
     /// one editor edit (Ctrl+Z brings the change back; see <see cref="InlineDiffAdornment.ReplaceText"/> for saving),
-    /// otherwise the file on disk is rewritten and an open document reloaded.
+    /// otherwise the file on disk gets its exact original bytes back and an open document is reloaded.
     /// </summary>
     internal void UndoFile(string filePath)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
-        if (!_sessions.TryGetValue(filePath, out var session)) return;
+        if (_pending.Get(filePath) is not { } change) return;
         var view = TryGetOpenView(filePath);
-        if (view is not null && session.Kind == DiffKind.Modified
-            && InlineDiffAdornment.ReplaceText(view, session.OriginalContent))
+        if (view is not null && change.Kind == DiffKind.Modified
+            && InlineDiffAdornment.ReplaceText(view, change.OriginalContent, this))
         {
             Log($"Undo in the editor: {filePath}");
             InlineDiffAdornment.DetachIfPresent(view);
-            RemoveSession(session);
+            if (_pending.Remove(change)) Unregister(filePath);
+            RaisePendingCountChanged();
             return;
         }
         UndoSession(filePath);
         if (view is not null) InlineDiffAdornment.DetachIfPresent(view);
-        if (session.Kind == DiffKind.Added)
+        if (change.Kind == DiffKind.Added)
             CloseDocument(filePath);
         else if (view is not null)
             InlineDiffAdornment.ReloadDocument(view);
@@ -79,7 +138,7 @@ internal sealed class InlineDiffManager : IDisposable
     internal void OpenFile(string filePath)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
-        if (!_sessions.TryGetValue(filePath, out var session) || session.Kind == DiffKind.Deleted) return;
+        if (_pending.Get(filePath) is not { } change || change.Kind == DiffKind.Deleted) return;
         NavigateToFile(filePath);
     }
 
@@ -98,112 +157,57 @@ internal sealed class InlineDiffManager : IDisposable
         }
     }
 
-    public InlineDiffManager(IDiffBroker diffBroker, AsyncPackage package)
-    {
-        _diffBroker = diffBroker;
-        _package = package;
-        _diffBroker.DiffCompleted += OnDiffCompleted;
-    }
+    public PendingChange? GetSession(string filePath) => _pending.Get(filePath);
 
-    public InlineDiffSession? GetSession(string filePath)
-    {
-        _sessions.TryGetValue(filePath, out var session);
-        return session;
-    }
+    /// <summary>The editor saved the file after an Undo: its content is the user's, not a change to list again.</summary>
+    internal void RecordSaved(string filePath) => _pending.RecordSaved(filePath);
 
     public void KeepSession(string filePath)
     {
-        Log($"Keep: {filePath}");
-        _sessions.TryRemove(filePath, out _);
-        UnregisterFile(filePath);
+        if (_pending.Keep(filePath)) Unregister(filePath);
         RaisePendingCountChanged();
-    }
-
-    /// <summary>Drops <paramref name="session"/> unless it was replaced in the meantime. Returns whether it did.</summary>
-    bool RemoveSession(InlineDiffSession session)
-    {
-        var entry = new KeyValuePair<string, InlineDiffSession>(session.FilePath, session);
-        if (!((ICollection<KeyValuePair<string, InlineDiffSession>>)_sessions).Remove(entry)) return false;
-        UnregisterFile(session.FilePath);
-        RaisePendingCountChanged();
-        return true;
     }
 
     /// <summary>
     /// Takes the text of the file's open editor as its current content, so the hunks follow what the user sees and
-    /// types (the user's own edits count as changes against the start of the turn). Returns the session to draw, or
-    /// null when nothing is pending any more (the session is dropped).
+    /// types (the user's own edits count as changes against the start of the turn). Returns the change to draw, or
+    /// null when nothing is pending any more (it is dropped).
     /// </summary>
-    internal InlineDiffSession? UpdateFromEditor(string filePath, string text)
+    internal PendingChange? UpdateFromEditor(string filePath, string text)
     {
-        if (!_sessions.TryGetValue(filePath, out var session)) return null;
-        if (string.Equals(session.NewContent, text, StringComparison.Ordinal)) return session;
-
-        var updated = new InlineDiffSession(filePath, session.OriginalContent, text, session.Kind, session.Source);
-        if (updated.Kind == DiffKind.Modified && updated.Hunks.Count == 0)
-        {
-            Log($"Editor text is back to the original: {filePath}");
-            RemoveSession(session);
-            return null;
-        }
-        if (!_sessions.TryUpdate(filePath, updated, session)) return GetSession(filePath);
-        RaisePendingCountChanged();
-        return updated;
+        var before = _pending.Get(filePath);
+        var change = _pending.UpdateText(filePath, text);
+        if (change is null) Unregister(filePath);
+        if (!ReferenceEquals(change, before)) RaisePendingCountChanged();
+        return change;
     }
 
     /// <summary>
-    /// Keeps one hunk of <paramref name="session"/>: it becomes part of the original, so it is no longer a change and
-    /// Undo leaves it alone. Returns the session to draw, or null when that was the last hunk (the session is dropped).
-    /// Does nothing to a session that was replaced in the meantime (returns the current one).
+    /// Keeps one hunk: it becomes part of the original, so it is no longer a change and Undo leaves it alone. Returns
+    /// the change to draw, or null when that was the last hunk (it is dropped).
     /// </summary>
-    internal InlineDiffSession? KeepHunk(InlineDiffSession session, LineHunk hunk)
+    internal PendingChange? KeepHunk(PendingChange change, LineHunk hunk)
     {
-        var filePath = session.FilePath;
-        var original = LineDiff.KeepHunk(session.OriginalContent, session.NewContent, hunk);
-        var updated = new InlineDiffSession(filePath, original, session.NewContent, session.Kind, session.Source);
-        if (updated.Kind == DiffKind.Modified && updated.Hunks.Count == 0)
-        {
-            Log($"Keep (last hunk): {filePath}");
-            return RemoveSession(session) ? null : GetSession(filePath);
-        }
-        if (!_sessions.TryUpdate(filePath, updated, session)) return GetSession(filePath);
-        Log($"Keep hunk at line {hunk.NewStart + 1}: {filePath}");
+        var updated = _pending.KeepHunk(change, hunk);
+        if (updated is null) Unregister(change.FilePath);
         RaisePendingCountChanged();
         return updated;
     }
 
     public void UndoSession(string filePath)
     {
-        if (_sessions.TryRemove(filePath, out var session))
-        {
-            Log($"Undo: reverting {filePath}");
-            UnregisterFile(filePath);
-            try
-            {
-                DiffKindRules.RestoreOriginal(session.Kind, filePath, session.OriginalContent);
-            }
-            catch (Exception ex)
-            {
-                Log($"Undo failed: {ex.Message}");
-            }
-            RaisePendingCountChanged();
-        }
+        if (_pending.Undo(filePath) is null) return;
+        Unregister(filePath);
+        RaisePendingCountChanged();
     }
-
-    /// <summary>Paths of the pending files from one source, or all of them when <paramref name="source"/> is null.</summary>
-    List<string> PathsFrom(DiffSource? source) =>
-        _sessions.Values.Where(s => source is null || s.Source == source).Select(s => s.FilePath).ToList();
 
     /// <summary>Keeps every pending change of one group of the list (null = both groups).</summary>
     internal void AcceptAll(DiffSource? source = null)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
-        var paths = PathsFrom(source);
-        Log($"AcceptAll ({source?.ToString() ?? "all"}): {paths.Count} sessions");
-        foreach (var path in paths)
+        foreach (var path in _pending.KeepAll(source))
         {
-            _sessions.TryRemove(path, out _);
-            UnregisterFile(path);
+            Unregister(path);
             DetachAdornment(path);
         }
         RaisePendingCountChanged();
@@ -213,26 +217,11 @@ internal sealed class InlineDiffManager : IDisposable
     internal void RejectAll(DiffSource? source = null)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
-        var paths = PathsFrom(source);
-        Log($"RejectAll ({source?.ToString() ?? "all"}): {paths.Count} sessions");
-        foreach (var path in paths)
+        foreach (var change in _pending.UndoAll(source))
         {
-            var created = false;
-            if (_sessions.TryRemove(path, out var session))
-            {
-                UnregisterFile(path);
-                created = session.Kind == DiffKind.Added;
-                try
-                {
-                    DiffKindRules.RestoreOriginal(session.Kind, path, session.OriginalContent);
-                }
-                catch (Exception ex)
-                {
-                    Log($"RejectAll revert failed for {path}: {ex.Message}");
-                }
-            }
-            DetachAdornment(path);
-            if (created) CloseDocument(path);
+            Unregister(change.FilePath);
+            DetachAdornment(change.FilePath);
+            if (change.Kind == DiffKind.Added) CloseDocument(change.FilePath);
         }
         RaisePendingCountChanged();
     }
@@ -255,47 +244,25 @@ internal sealed class InlineDiffManager : IDisposable
     void OnDiffCompleted(DiffRequest request)
     {
         Log($"DiffCompleted: {request.FilePath}");
+        var update = _pending.Apply(request);
+        if (update == PendingUpdate.None) return;
 
-        // Preserve the true original across multiple LLM edits to the same file.
-        var originalContent = _sessions.TryGetValue(request.FilePath, out var existing)
-            ? existing.OriginalContent
-            : request.OriginalContent;
-
-        // A file that was created or deleted stays that way across later edits; a file created and then
-        // deleted again in the same turn is no change at all (kind == null).
-        var kind = DiffKindRules.Merge(existing?.Kind, request.Kind);
-        var source = DiffKindRules.MergeSource(existing?.Source, request.Source);
-        var session = kind is { } k ? new InlineDiffSession(request.FilePath, originalContent, request.ProposedContent, k, source) : null;
-
-        // A modification without hunks changes nothing. A created or deleted file counts even when it is empty.
-        if (session is null || (session.Kind == DiffKind.Modified && session.Hunks.Count == 0))
+        var change = _pending.Get(request.FilePath);
+        if (update == PendingUpdate.Removed || change is null)
         {
-            Log("No change left - skipping inline diff");
-            if (existing is not null)
+            // The agent put the file back as it was: remove the row and the adornment.
+            Log("No change left - removing it from the list");
+            Unregister(request.FilePath);
+            RaisePendingCountChanged();
+            UiThread.Post("InlineDiff detach", () =>
             {
-                // LLM reverted to original — remove phantom session and adornment.
-                _sessions.TryRemove(request.FilePath, out _);
-                UnregisterFile(request.FilePath);
-                RaisePendingCountChanged();
-                UiThread.Post("InlineDiff detach", () =>
-                {
-                    ThreadHelper.ThrowIfNotOnUIThread();
-                    DetachAdornment(request.FilePath);
-                });
-            }
+                ThreadHelper.ThrowIfNotOnUIThread();
+                DetachAdornment(request.FilePath);
+            });
             return;
         }
 
-        // A scan reporting what is already listed changes nothing (unless it now knows the agent made the change).
-        if (request.FoundByScan && existing is not null && existing.Kind == session.Kind && existing.Source == session.Source
-            && string.Equals(existing.NewContent, session.NewContent, StringComparison.Ordinal))
-            return;
-
-        bool isUpdate = existing is not null;
-        _sessions[request.FilePath] = session;
-        // A deleted file has no editor to decorate, and must not decorate one the user recreates later.
-        if (session.Kind == DiffKind.Deleted) UnregisterFile(request.FilePath);
-        else _fileRegistry[request.FilePath] = this;
+        Register(change);
         RaisePendingCountChanged();
 
         // Never opens the file: opening would take focus from wherever the user is typing and pile up a tab per
@@ -306,9 +273,7 @@ internal sealed class InlineDiffManager : IDisposable
             ThreadHelper.ThrowIfNotOnUIThread();
             try
             {
-                if (isUpdate)
-                    DetachAdornment(request.FilePath);
-                if (session.Kind == DiffKind.Deleted) return;
+                DetachAdornment(request.FilePath);
                 AttachAdornmentIfOpen(request.FilePath);
             }
             catch (Exception ex)
@@ -322,60 +287,28 @@ internal sealed class InlineDiffManager : IDisposable
     void AttachAdornmentIfOpen(string filePath)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
-        var session = GetSession(filePath);
-        if (session is null || session.Kind == DiffKind.Deleted) return;
+        var change = _pending.Get(filePath);
+        if (change is null || change.Kind == DiffKind.Deleted) return;
         var view = TryGetOpenView(filePath);
-        if (view is not null) InlineDiffAdornment.Attach(view, session, this);
+        if (view is not null) InlineDiffAdornment.Attach(view, change, this);
     }
 
     /// <summary>
-    /// Looks at every pending file on disk again and fixes the list: a file that is back to how it started
-    /// drops out, a created file that is gone drops out, a modified one that is gone becomes deleted, and so on.
+    /// Looks at every pending file on disk again and fixes the list (see <see cref="PendingChanges.ResyncWithDisk"/>).
     /// Call after something rewrote files behind the list's back (a revert to an earlier chat message).
     /// </summary>
     internal void ResyncWithDisk()
     {
         ThreadHelper.ThrowIfNotOnUIThread();
-        var changed = false;
-        foreach (var path in _sessions.Keys.ToList())
+        var changed = _pending.ResyncWithDisk();
+        foreach (var (path, change) in changed)
         {
-            if (!_sessions.TryGetValue(path, out var session)) continue;
-
-            string? current = null;
-            try
-            {
-                if (System.IO.File.Exists(path)) current = System.IO.File.ReadAllText(path);
-            }
-            catch (Exception ex)
-            {
-                Log($"Resync: could not read {path}: {ex.Message}");
-                continue;
-            }
-
-            var kind = DiffKindRules.Classify(session.Kind != DiffKind.Added, session.OriginalContent, current);
-            if (kind is null)
-            {
-                Log($"Resync: nothing pending for {path} any more");
-                _sessions.TryRemove(path, out _);
-                UnregisterFile(path);
-                DetachAdornment(path);
-                changed = true;
-                continue;
-            }
-
-            if (kind == session.Kind && string.Equals(current ?? "", session.NewContent, StringComparison.Ordinal))
-                continue;
-
-            Log($"Resync: {path} is now {kind}");
-            var updated = new InlineDiffSession(path, session.OriginalContent, current ?? "", kind.Value, session.Source);
-            _sessions[path] = updated;
-            if (kind == DiffKind.Deleted) UnregisterFile(path);
-            else _fileRegistry[path] = this;
+            if (change is null) Unregister(path);
+            else Register(change);
             DetachAdornment(path);
             AttachAdornmentIfOpen(path);
-            changed = true;
         }
-        if (changed) RaisePendingCountChanged();
+        if (changed.Count > 0) RaisePendingCountChanged();
     }
 
     void OpenFileAndAttachAdornment(string filePath)
@@ -393,15 +326,15 @@ internal sealed class InlineDiffManager : IDisposable
             return;
         }
 
-        var session = GetSession(filePath);
-        if (session is null)
+        var change = _pending.Get(filePath);
+        if (change is null)
         {
-            Log("Session was removed before adornment could attach");
+            Log("The change was removed before the adornment could attach");
             return;
         }
 
-        Log($"Attaching inline diff adornment to {filePath} ({session.Hunks.Count} hunks)");
-        InlineDiffAdornment.Attach(wpfTextView, session, this);
+        Log($"Attaching inline diff adornment to {filePath} ({change.Hunks.Count} hunks)");
+        InlineDiffAdornment.Attach(wpfTextView, change, this);
     }
 
     static IWpfTextView? GetWpfTextView(IVsWindowFrame? frame)
@@ -445,7 +378,14 @@ internal sealed class InlineDiffManager : IDisposable
         }
     }
 
-    void UnregisterFile(string filePath)
+    // A deleted file has no editor to decorate, and must not decorate one the user recreates later.
+    void Register(PendingChange change)
+    {
+        if (change.Kind == DiffKind.Deleted) Unregister(change.FilePath);
+        else _fileRegistry[change.FilePath] = this;
+    }
+
+    void Unregister(string filePath)
     {
         if (_fileRegistry.TryGetValue(filePath, out var owner) && owner == this)
             _fileRegistry.TryRemove(filePath, out _);
@@ -454,9 +394,8 @@ internal sealed class InlineDiffManager : IDisposable
     public void Dispose()
     {
         _diffBroker.DiffCompleted -= OnDiffCompleted;
-        foreach (var path in _sessions.Keys.ToList())
-            UnregisterFile(path);
-        _sessions.Clear();
+        foreach (var change in _pending.All())
+            Unregister(change.FilePath);
     }
 
     static void Log(string message)

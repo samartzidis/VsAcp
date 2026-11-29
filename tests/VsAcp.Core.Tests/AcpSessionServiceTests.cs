@@ -240,6 +240,26 @@ public class AcpSessionServiceTests
     }
 
     [Fact]
+    public async Task A_config_option_category_this_schema_does_not_list_does_not_stop_the_session()
+    {
+        // 2026-11-22: claude-agent-acp 0.109.1 sent "category":"speed"; the closed enum failed session/load and then
+        // session/new, so the chat could not start. The schema says unknown categories MUST be handled gracefully.
+        var options = new object[]
+        {
+            new { type = "select", id = "model", name = "Model", category = "model", currentValue = "a", options = new[] { new { value = "a", name = "A" } } },
+            new { type = "select", id = "fast", name = "Fast mode", category = "speed", currentValue = "off", options = new[] { new { value = "off", name = "Off" } } }
+        };
+        using var h = await ChatHarness.CreateAsync(new { newSession = new { configOptions = options } });
+
+        Assert.Equal(TurnResult.Completed, await h.SendAsync("hello"));
+
+        var read = h.Service.ConfigOptions.Cast<SessionConfigOptionSelect>().ToList();
+        Assert.Equal(SessionConfigOptionCategory.Model, read[0].Category);
+        Assert.Equal(SessionConfigOptionCategory.Unknown, read[1].Category);
+        Assert.Equal("fast", read[1].Id);
+    }
+
+    [Fact]
     public async Task The_agent_can_push_new_config_options()
     {
         using var h = await ChatHarness.CreateAsync(new
@@ -452,41 +472,29 @@ public class AcpSessionServiceTests
         Assert.EndsWith("assets/", (string?)link["uri"]);
     }
 
-    // ---- the post-revert context prefix ----
-
-    private static object ThreeTurns() => new
-    {
-        turns = new object[]
-        {
-            new { when = "one", steps = new object[] { new { say = "A1" } } },
-            new { when = "two", steps = new object[] { new { say = "A2" } } },
-            new { when = "three", steps = new object[] { new { say = "A3" } } },
-            new { steps = new object[] { new { say = "ok" } } }
-        }
-    };
+    // ---- the note a forked chat gives its agent ----
 
     [Fact]
-    public async Task Clearing_the_chat_after_a_revert_drops_the_pending_context()
+    public async Task The_fork_note_goes_with_the_next_message_only()
     {
-        using var h = await ChatHarness.CreateAsync(ThreeTurns());
+        using var h = await ChatHarness.CreateAsync();
+        h.Service.PrimeForkNote();
+
         await h.SendAsync("one");
         await h.SendAsync("two");
-        await h.RevertToUserMessageAsync(1);
 
-        h.Service.ClearHistory();
-        await h.SendAsync("fresh");
-
-        Assert.DoesNotContain("<prior_conversation_context>", h.PromptTexts().Last());
+        var prompts = h.PromptTexts();
+        Assert.StartsWith("[This conversation was forked from another chat", prompts[0]);
+        Assert.EndsWith("My next request:\none", prompts[0].Replace("\r\n", "\n"));
+        Assert.Equal("two", prompts[1]);
     }
 
     [Fact]
-    public async Task A_send_stopped_before_its_prompt_went_out_leaves_the_context_for_the_next_one()
+    public async Task A_send_stopped_before_its_prompt_went_out_leaves_the_fork_note_for_the_next_one()
     {
-        using var h = await ChatHarness.CreateAsync(ThreeTurns());
-        await h.SendAsync("one");
-        await h.SendAsync("two");
-        await h.RevertToUserMessageAsync(1);
-        await h.Service.LoadSessionAsync(); // the new session is open; the context still waits for a message
+        using var h = await ChatHarness.CreateAsync();
+        await h.Service.LoadSessionAsync();
+        h.Service.PrimeForkNote();
 
         using var stopped = new CancellationTokenSource();
         stopped.Cancel();
@@ -500,41 +508,20 @@ public class AcpSessionServiceTests
 
         var prompts = h.PromptTexts();
         Assert.DoesNotContain(prompts, p => p.Contains("lost"));
-        Assert.Contains("[Assistant]: A1", prompts.Last());
+        Assert.StartsWith("[This conversation was forked from another chat", prompts.Last());
         Assert.EndsWith("three", prompts.Last());
     }
 
     [Fact]
-    public async Task A_second_revert_replaces_the_context_of_the_first()
+    public async Task Clearing_the_chat_drops_a_pending_fork_note()
     {
-        using var h = await ChatHarness.CreateAsync(ThreeTurns());
+        using var h = await ChatHarness.CreateAsync();
         await h.SendAsync("one");
-        await h.SendAsync("two");
-        await h.SendAsync("three");
-        await h.RevertToUserMessageAsync(2);
-        await h.RevertToUserMessageAsync(1);
+        h.Service.PrimeForkNote();
 
-        await h.SendAsync("next");
+        h.Service.ClearHistory();
+        await h.SendAsync("fresh");
 
-        var prompt = h.PromptTexts().Last();
-        Assert.Contains("A1", prompt);
-        Assert.DoesNotContain("A2", prompt);
-        Assert.DoesNotContain("A3", prompt);
-    }
-
-    [Fact]
-    public async Task The_context_lists_earlier_messages_by_speaker_and_ends_with_the_new_request()
-    {
-        using var h = await ChatHarness.CreateAsync(ThreeTurns());
-        await h.SendAsync("one");
-        await h.SendAsync("two");
-        await h.RevertToUserMessageAsync(1);
-
-        await h.SendRawAsync("never mind");
-        var prompt = h.PromptTexts().Last();
-
-        Assert.Contains("[User]: one", prompt);
-        Assert.Contains("[Assistant]: A1", prompt);
-        Assert.EndsWith("My next request:\nnever mind", prompt.Replace("\r\n", "\n"));
+        Assert.Equal("fresh", h.PromptTexts().Last());
     }
 }
