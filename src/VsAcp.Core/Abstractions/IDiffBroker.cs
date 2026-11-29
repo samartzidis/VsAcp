@@ -52,6 +52,13 @@ public class DiffRequest
     }
 
     public required string OriginalContent { get; init; }
+
+    /// <summary>
+    /// The exact bytes <see cref="OriginalContent"/> was decoded from (the checkpoint's blob), so an Undo writes the
+    /// file back byte for byte. Null when unknown: the text is then written as UTF-8.
+    /// </summary>
+    public byte[]? OriginalBytes { get; init; }
+
     public required string ProposedContent { get; init; }
     public DiffKind Kind { get; init; } = DiffKind.Modified;
 

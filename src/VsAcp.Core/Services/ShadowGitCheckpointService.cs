@@ -30,6 +30,12 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
     readonly string? _shadowRepoPath;
     readonly ILogger<ShadowGitCheckpointService> _logger;
 
+    // The checkpoint of this chat's current (or last) turn; see TurnCheckpointId.
+    string? _turnCheckpointId;
+
+    /// <summary>The size/modified-time cache beside the shadow repo (shared by the tabs, like the repo).</summary>
+    string StatsPath => Path.Combine(_shadowRepoPath!, "vsacp-file-stats");
+
     public ShadowGitCheckpointService(
         IOptions<VsAcpOptions> options,
         ILogger<ShadowGitCheckpointService> logger)
@@ -75,44 +81,16 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
         catch (Exception) { return path; }
     }
 
-    public Task<RestorePreview?> PreviewChangesSinceLatestCheckpointAsync(CancellationToken ct = default)
-        => Task.Run(() => PreviewChangesSinceLatestCheckpointCore(ct), ct);
+    public string? TurnCheckpointId => Volatile.Read(ref _turnCheckpointId);
 
-    public Task DeleteCheckpointsAsync(IReadOnlyCollection<string> checkpointIds, CancellationToken ct = default)
-        => Task.Run(() => DeleteCheckpointsCore(checkpointIds), ct);
+    public Task<RestorePreview?> PreviewChangesSinceTurnCheckpointAsync(CancellationToken ct = default)
+        => Task.Run(() => PreviewChangesSinceTurnCheckpointCore(ct), ct);
 
-    public Task<IReadOnlyDictionary<string, string>> CloneCheckpointsAsync(IReadOnlyCollection<string> checkpointIds, CancellationToken ct = default)
-        => Task.Run(() => CloneCheckpointsCore(checkpointIds), ct);
-
-    public string? GetFileAtLatestCheckpoint(string absolutePath)
-    {
-        if (_shadowRepoPath is null) return null;
-        try
-        {
-            if (!Repository.IsValid(_shadowRepoPath)) return null;
-
-            using var repo = new Repository(_shadowRepoPath);
-            var commit = GetLatestCheckpointCommit(repo);
-            if (commit is null) return null;
-
-            var gitPath = ToGitPath(absolutePath, _workspaceFolder);
-
-            // Tree[path] resolves nested forward-slash paths through subtrees automatically.
-            var entry = commit.Tree[gitPath];
-            if (entry?.TargetType != TreeEntryTargetType.Blob) return null;
-
-            var blob = (Blob)entry.Target;
-            using var reader = new System.IO.StreamReader(blob.GetContentStream());
-            return reader.ReadToEnd();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug("[Checkpoint] GetFileAtLatestCheckpoint failed for {Path}: {Msg}", absolutePath, ex.Message);
-            return null;
-        }
-    }
-
-    public bool WasAbsentAtLatestCheckpoint(string absolutePath)
+    /// <summary>
+    /// Whether a snapshot would capture a file at <paramref name="absolutePath"/> by its place alone: inside the
+    /// workspace, not in an excluded folder, not an excluded extension (size is not checked).
+    /// </summary>
+    private bool IsSnapshotPath(string absolutePath)
     {
         if (_shadowRepoPath is null) return false;
         try
@@ -120,15 +98,100 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
             var root = ProjectFolders.Normalize(_workspaceFolder);
             var full = Path.GetFullPath(absolutePath);
             if (root is null || !full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return false;
-
-            // Never part of a snapshot, so its absence from the tree proves nothing.
+            var relative = full.Substring(root.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (relative.Length == 0) return false;
             if (ExcludedExtensions.Contains(Path.GetExtension(full))) return false;
-            var segments = full.Substring(root.Length).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (segments.Take(segments.Length - 1).Any(ExcludedFolders.Contains)) return false;
+            var segments = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return !segments.Take(segments.Length - 1).Any(ExcludedFolders.Contains);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 
+    public string? StoreContent(byte[] content)
+    {
+        if (_shadowRepoPath is null) return null;
+        try
+        {
+            EnsureShadowRepo();
+            using var repo = new Repository(_shadowRepoPath);
+            using var stream = new MemoryStream(content, writable: false);
+            return repo.ObjectDatabase.CreateBlob(stream).Sha;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("[Checkpoint] Could not store content: {Msg}", ex.Message);
+            return null;
+        }
+    }
+
+    public byte[]? ReadContent(string id)
+    {
+        if (_shadowRepoPath is null || string.IsNullOrEmpty(id)) return null;
+        try
+        {
+            if (!Repository.IsValid(_shadowRepoPath)) return null;
+            using var repo = new Repository(_shadowRepoPath);
+            return repo.Lookup<Blob>(id) is { } blob ? ReadAll(blob) : null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("[Checkpoint] Could not read content {Id}: {Msg}", id, ex.Message);
+            return null;
+        }
+    }
+
+    static byte[] ReadAll(Blob blob)
+    {
+        using var stream = blob.GetContentStream();
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        return buffer.ToArray();
+    }
+
+    public Task DeleteCheckpointsAsync(IReadOnlyCollection<string> checkpointIds, CancellationToken ct = default)
+        => Task.Run(() => DeleteCheckpointsCore(checkpointIds), ct);
+
+    public Task<IReadOnlyDictionary<string, string>> CloneCheckpointsAsync(IReadOnlyCollection<string> checkpointIds, CancellationToken ct = default)
+        => Task.Run(() => CloneCheckpointsCore(checkpointIds), ct);
+
+    public byte[]? GetFileAtTurnCheckpoint(string absolutePath)
+    {
+        if (_shadowRepoPath is null) return null;
+        try
+        {
+            if (!Repository.IsValid(_shadowRepoPath)) return null;
+
+            using var repo = new Repository(_shadowRepoPath);
+            var commit = GetTurnCheckpointCommit(repo);
+            if (commit is null) return null;
+
+            var gitPath = ToGitPath(Path.GetFullPath(absolutePath), _workspaceFolder);
+
+            // Tree[path] resolves nested forward-slash paths through subtrees automatically.
+            var entry = commit.Tree[gitPath];
+            if (entry?.TargetType != TreeEntryTargetType.Blob) return null;
+            return ReadAll((Blob)entry.Target);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("[Checkpoint] GetFileAtTurnCheckpoint failed for {Path}: {Msg}", absolutePath, ex.Message);
+            return null;
+        }
+    }
+
+    public bool WasAbsentAtTurnCheckpoint(string absolutePath)
+    {
+        // Never part of a snapshot, so its absence from the tree proves nothing.
+        if (!IsSnapshotPath(absolutePath)) return false;
+        try
+        {
+            var full = Path.GetFullPath(absolutePath);
             if (!Repository.IsValid(_shadowRepoPath)) return false;
             using var repo = new Repository(_shadowRepoPath);
-            var commit = GetLatestCheckpointCommit(repo);
+            var commit = GetTurnCheckpointCommit(repo);
             if (commit is null) return false;
 
             if (commit.Tree[ToGitPath(full, _workspaceFolder)] is not null) return false;
@@ -136,7 +199,7 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
         }
         catch (Exception ex)
         {
-            _logger.LogDebug("[Checkpoint] WasAbsentAtLatestCheckpoint failed for {Path}: {Msg}", absolutePath, ex.Message);
+            _logger.LogDebug("[Checkpoint] WasAbsentAtTurnCheckpoint failed for {Path}: {Msg}", absolutePath, ex.Message);
             return false;
         }
     }
@@ -174,6 +237,12 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
             var walkStart = DateTimeOffset.UtcNow;
             var prevTime = prevCommit?.Author.When.UtcDateTime ?? DateTime.MinValue;
 
+            // Size and modified time of each file when it was last read, with the blob it gave (FileStats). A file is
+            // re-read unless both are exactly as recorded for the blob the previous tree holds, so a file written
+            // with an older timestamp (unzip, robocopy, cp -p) is still captured.
+            var stats = FileStats.Load(StatsPath, _logger);
+            var newStats = new FileStats();
+
             // Track which git-relative paths are still present on disk
             var presentPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -196,24 +265,34 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
 
                 presentPaths.Add(gitPath);
 
-                // Only re-blob files that changed since the previous snapshot. A file that is not in the
-                // previous tree must be captured whatever its timestamp: copying or unzipping a file keeps
-                // its old modified date, and one that was skipped here would look "created later" to a
-                // restore, which deletes such files.
-                if (prevCommit is null
-                    || info.LastWriteTimeUtc >= prevTime
-                    || prevCommit.Tree[gitPath] is null)
+                // Only re-blob files that changed since the previous snapshot: unchanged means the previous tree
+                // holds the file, its size and modified time are exactly what they were when that blob was read,
+                // that read was not racy (FileStats.Stat.Trusted) and the file is older than the previous walk.
+                // A file that is not in the previous tree is always captured: one skipped here would look
+                // "created later" to a restore, which deletes such files.
+                var size = info.Length;
+                var modified = info.LastWriteTimeUtc.Ticks;
+                var previous = prevCommit?.Tree[gitPath];
+                if (previous?.TargetType == TreeEntryTargetType.Blob
+                    && info.LastWriteTimeUtc < prevTime
+                    && stats.TryGet(gitPath, out var stat)
+                    && stat.Trusted(previous.Target.Sha, size, modified))
                 {
-                    try
-                    {
-                        var blob = repo.ObjectDatabase.CreateBlob(absPath);
-                        treeDef.Add(gitPath, blob, Mode.NonExecutableFile);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogDebug("[Checkpoint] Skipping {Path}: {Msg}", absPath, ex.Message);
-                        unsnapshotted.Add(gitPath);
-                    }
+                    newStats.Set(gitPath, stat);
+                    continue;
+                }
+
+                try
+                {
+                    var readAt = DateTime.UtcNow.Ticks;
+                    var blob = repo.ObjectDatabase.CreateBlob(absPath);
+                    treeDef.Add(gitPath, blob, Mode.NonExecutableFile);
+                    newStats.Set(gitPath, new FileStats.Stat(blob.Sha, size, modified, readAt));
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug("[Checkpoint] Skipping {Path}: {Msg}", absPath, ex.Message);
+                    unsnapshotted.Add(gitPath);
                 }
             }
 
@@ -243,6 +322,8 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
                 prettifyMessage: false);
 
             repo.Refs.Add(RefPrefix + checkpointId, commit.Id);
+            Volatile.Write(ref _turnCheckpointId, checkpointId);
+            newStats.Save(StatsPath, _logger);
 
             _logger.LogInformation("[Checkpoint] Created {Id} ({Files} paths, {Unsnapshotted} present but not captured)",
                 checkpointId, presentPaths.Count, unsnapshotted.Count);
@@ -371,23 +452,22 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
         }
     }
 
-    private RestorePreview? PreviewChangesSinceLatestCheckpointCore(CancellationToken ct)
+    private RestorePreview? PreviewChangesSinceTurnCheckpointCore(CancellationToken ct)
     {
         if (_shadowRepoPath is null || !Repository.IsValid(_shadowRepoPath)) return null;
-
-        string? checkpointId;
-        using (var repo = new Repository(_shadowRepoPath))
-        {
-            checkpointId = repo.Refs
-                .Where(r => r.CanonicalName.StartsWith(RefPrefix, StringComparison.Ordinal))
-                .Select(r => r.CanonicalName)
-                .OrderByDescending(n => n, StringComparer.Ordinal)
-                .Select(n => n.Substring(RefPrefix.Length))
-                .FirstOrDefault();
-        }
+        var checkpointId = Volatile.Read(ref _turnCheckpointId);
         if (checkpointId is null) return null;
 
-        var relative = PreviewRestoreCore(checkpointId, null, ct);
+        RestorePreview relative;
+        try
+        {
+            relative = PreviewRestoreCore(checkpointId, null, ct);
+        }
+        catch (InvalidOperationException)
+        {
+            return null; // the checkpoint was deleted meanwhile
+        }
+
         IReadOnlyList<string> Absolute(IReadOnlyList<string> paths) =>
             paths.Select(p => ToAbsPath(p, _workspaceFolder)).ToList();
         return new RestorePreview
@@ -564,6 +644,8 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
 
             repo.Refs.Remove(name);
             _logger.LogDebug("[Checkpoint] Deleted {Ref}", name);
+            if (id == Volatile.Read(ref _turnCheckpointId))
+                Interlocked.CompareExchange(ref _turnCheckpointId, null, id);
         }
     }
 
@@ -633,6 +715,14 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
             Repository.Init(_shadowRepoPath, isBare: true);
             _logger.LogInformation("[Checkpoint] Initialised shadow repo at {Path}", _shadowRepoPath);
         }
+    }
+
+    /// <summary>The commit of <see cref="TurnCheckpointId"/>, or null when there is none (or it was deleted).</summary>
+    private Commit? GetTurnCheckpointCommit(Repository repo)
+    {
+        var id = Volatile.Read(ref _turnCheckpointId);
+        if (id is null || repo.Refs[RefPrefix + id] is not { } reference) return null;
+        return repo.Lookup<Commit>(reference.TargetIdentifier);
     }
 
     private static Commit? GetLatestCheckpointCommit(Repository repo)

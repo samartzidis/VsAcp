@@ -8,12 +8,6 @@ Integrate Claude Code, Cursor and other ACP-compliant agents directly into the V
 
 A Visual Studio extension that hosts AI coding agents - Claude Code, Cursor, or any other [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) compliant agent - in a native chat tool window, integrating it to Visual Studio's files, editors, terminals, and permission system.
 
-<p align="center">
-  <a href="docs/screenshot.png">
-    <img src="docs/screenshot.png" alt="VsAcp in Visual Studio: agent edits shown as inline Keep/Undo diffs in the editor, with the chat window and pending-files list on the right" width="900">
-  </a>
-</p>
-
 ## Capabilities
 
 - **Chat tool window** - multiple tabs, each a persistent session restored across VS restarts
@@ -51,7 +45,7 @@ Separately, two methods that *are* in the stable v1 schema aren't wired up yet:
 The built-in **Claude Code** preset (**Tools \> Options \> ACP Agent**) runs `npx @agentclientprotocol/claude-agent-acp@0.102.0 --yes` (the release VsAcp is tested against), so it needs:
 
 - **Node.js / npm** on `PATH` - `npx` fetches and runs the bridge package on demand, no separate install required
-- **The [Claude Code CLI](https://code.claude.com/docs/en/overview)** installed and signed in (`claude` on `PATH`, logged in via a Claude.ai subscription or an `ANTHROPIC_API_KEY`) - the bridge drives this CLI under the hood, so it needs its own working session
+- **The **[**Claude Code CLI**](https://code.claude.com/docs/en/overview) installed and signed in (`claude` on `PATH`, logged in via a Claude.ai subscription or an `ANTHROPIC_API_KEY`) - the bridge drives this CLI under the hood, so it needs its own working session
 
 Run `claude` once from a terminal to install dependencies and complete login before using the preset in VsAcp.
 

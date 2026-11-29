@@ -145,15 +145,66 @@ public class LineDiffTests
     }
 
     [Fact]
-    public void Above_the_size_cap_the_changed_middle_is_one_hunk()
+    public void Past_the_work_budget_the_changed_middle_is_one_hunk()
     {
         var original = L("head", "1", "2", "3", "tail");
         var current = L("head", "one", "2", "three", "tail");
 
-        var hunk = Assert.Single(LineDiff.Compute(original, current, maxLcsCells: 4));
+        var hunk = Assert.Single(LineDiff.Compute(original, current, maxEditCost: 1));
 
         Assert.Equal((1, 3, 1, 3), (hunk.OldStart, hunk.OldCount, hunk.NewStart, hunk.NewCount));
         Assert.Equal(original, LineDiff.UndoHunk(original, current, hunk));
+    }
+
+    [Fact]
+    public void Edits_far_apart_in_a_large_file_are_separate_hunks()
+    {
+        var lines = Enumerable.Range(0, 3000).Select(i => $"line {i}").ToArray();
+        var original = L(lines);
+        lines[100] = "changed near the top";
+        lines[2900] = "changed near the end";
+        var current = L(lines);
+
+        var hunks = LineDiff.Compute(original, current);
+
+        Assert.Equal(new[] { (100, 1, 100, 1), (2900, 1, 2900, 1) },
+            hunks.Select(h => (h.OldStart, h.OldCount, h.NewStart, h.NewCount)));
+    }
+
+    [Fact]
+    public void The_diff_is_minimal()
+    {
+        // Every pair of random texts over a small alphabet: the changed line counts must equal those of a
+        // longest common subsequence, computed here the slow way.
+        var random = new Random(1234);
+        for (var round = 0; round < 500; round++)
+        {
+            var a = RandomLines(random);
+            var b = RandomLines(random);
+            var hunks = LineDiff.Compute(T(a), T(b));
+
+            var common = LcsLength(a, b);
+            Assert.Equal(a.Length - common, hunks.Sum(h => h.OldCount));
+            Assert.Equal(b.Length - common, hunks.Sum(h => h.NewCount));
+            var start = T(a);
+            for (var left = LineDiff.Compute(start, T(b)); left.Count > 0; left = LineDiff.Compute(start, T(b)))
+                start = LineDiff.KeepHunk(start, T(b), left[0]);
+            Assert.Equal(T(b), start);
+        }
+    }
+
+    static string T(string[] lines) => lines.Length == 0 ? "" : L(lines);
+
+    static string[] RandomLines(Random random) =>
+        Enumerable.Range(0, random.Next(0, 25)).Select(_ => ((char)('a' + random.Next(0, 4))).ToString()).ToArray();
+
+    static int LcsLength(string[] a, string[] b)
+    {
+        var dp = new int[a.Length + 1, b.Length + 1];
+        for (var i = a.Length - 1; i >= 0; i--)
+            for (var j = b.Length - 1; j >= 0; j--)
+                dp[i, j] = a[i] == b[j] ? dp[i + 1, j + 1] + 1 : Math.Max(dp[i + 1, j], dp[i, j + 1]);
+        return dp[0, 0];
     }
 
     [Fact]

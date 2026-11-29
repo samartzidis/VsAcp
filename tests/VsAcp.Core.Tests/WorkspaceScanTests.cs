@@ -160,4 +160,78 @@ public class WorkspaceScanTests
 
         Assert.Empty(diffs);
     }
+
+    [Fact]
+    public async Task Undoing_an_earlier_turns_change_during_a_turn_is_not_listed_again_when_it_ends()
+    {
+        // The Undo puts back the original from before turn 1; turn 2's checkpoint holds the agent's edit, so the turn-end
+        // scan would take the Undo for a new change.
+        using var h = await ChatHarness.CreateAsync(new
+        {
+            turns = new[]
+            {
+                new { when = "edit it", steps = new object[] { new { write = new { path = "a.txt", content = "agent" } }, new { say = "edited" } } },
+                new { when = "anything else", steps = new object[] { new { delayMs = 2500 }, new { say = "thought about it" } } },
+            }
+        });
+        h.Diffs.DiffCompleted += r => h.Pending.Apply(r);
+        h.WriteFile("a.txt", "original");
+
+        await h.SendAsync("edit it");
+        await h.WaitUntilAsync(() => h.Pending.Get(h.PathOf("a.txt")) is not null, "the edit listed");
+
+        var firstCheckpoint = h.Checkpoints.TurnCheckpointId;
+        var secondTurn = h.SendAsync("anything else?");
+        await h.WaitUntilAsync(() => h.Checkpoints.TurnCheckpointId != firstCheckpoint, "turn 2's checkpoint");
+        await Task.Delay(200);
+        h.Pending.Undo(h.PathOf("a.txt"));
+        await secondTurn;
+        await Task.Delay(500); // the turn-end scan
+
+        Assert.Equal("original", File.ReadAllText(h.PathOf("a.txt")));
+        Assert.Null(h.Pending.Get(h.PathOf("a.txt")));
+    }
+
+    [Fact]
+    public async Task Changes_to_files_the_projects_git_ignores_are_not_listed_unless_the_agent_names_them()
+    {
+        using var h = await ChatHarness.CreateAsync(new
+        {
+            turns = new[]
+            {
+                new
+                {
+                    steps = new object[]
+                    {
+                        new { update = new { sessionUpdate = "tool_call", toolCallId = "sh", title = "build", kind = "execute", status = "pending" } },
+                        new { disk = new { path = "build.log", content = "built" } },
+                        new { disk = new { path = "gen/out.g.cs", content = "generated" } },
+                        new { disk = new { path = "named.log", content = "the agent's" } },
+                        new { disk = new { path = "notes.txt", content = "listed" } },
+                        new { update = new
+                        {
+                            sessionUpdate = "tool_call_update",
+                            toolCallId = "sh",
+                            _meta = new { claudeCode = new { toolResponse = new { bashEditDiff = new { changedFiles = new[] { "{cwd}\\named.log" } } } } }
+                        } },
+                        new { update = new { sessionUpdate = "tool_call_update", toolCallId = "sh", status = "completed" } },
+                        new { say = "built" }
+                    }
+                }
+            }
+        });
+        LibGit2Sharp.Repository.Init(h.Workspace);
+        h.WriteFile(".gitignore", "*.log\ngen/\n");
+        var diffs = new ConcurrentQueue<DiffRequest>();
+        h.Diffs.DiffCompleted += diffs.Enqueue;
+
+        await h.SendAsync("build it");
+        await h.WaitUntilAsync(() => diffs.Any(d => d.FilePath == h.PathOf("notes.txt"))
+            && diffs.Any(d => d.FilePath == h.PathOf("named.log") && d.Source == DiffSource.Agent), "the listed changes");
+        await Task.Delay(500); // nothing more should arrive
+
+        Assert.DoesNotContain(diffs, d => d.FilePath == h.PathOf("build.log"));
+        Assert.DoesNotContain(diffs, d => d.FilePath == h.PathOf("gen/out.g.cs"));
+        Assert.All(diffs.Where(d => d.FilePath == h.PathOf("named.log")), d => Assert.Equal(DiffSource.Agent, d.Source));
+    }
 }

@@ -153,6 +153,11 @@ public class JsonSessionStore : ISessionStore
             var messagesPath = MessagesPath(sessionId);
             if (File.Exists(messagesPath))
                 File.Delete(messagesPath);
+
+            // The chat's pending-changes list (PendingChanges) goes with it.
+            var pendingPath = PendingChanges.PendingChangesFile(_basePath, sessionId);
+            if (File.Exists(pendingPath))
+                File.Delete(pendingPath);
         }
         finally
         {

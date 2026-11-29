@@ -27,9 +27,12 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IPermissionBroker, PermissionBroker>();
         services.AddSingleton<IElicitationBroker, ElicitationBroker>();
         services.AddSingleton<IDiffBroker, DiffBroker>();
+        services.AddSingleton<ClientWrites>();
+        services.AddSingleton<PendingChanges>();
 
         services.AddSingleton<AgentProcessHost>();
         services.AddSingleton<ToolCallAccumulator>();
+        services.AddSingleton<GitIgnoreRules>();
         services.AddSingleton<ToolCallDiffNotifier>();
         services.AddSingleton<SessionUpdateAdapter>();
         services.AddSingleton<PermissionHandler>();
