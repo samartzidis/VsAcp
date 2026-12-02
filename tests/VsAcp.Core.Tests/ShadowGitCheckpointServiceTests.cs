@@ -305,6 +305,28 @@ public sealed class ShadowGitCheckpointServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task A_case_only_rename_leaves_no_stale_entry_behind()
+    {
+        // 2026-12-01: after App.csproj -> app.csproj the old entry stayed in every later tree, and every turn's
+        // scan listed the file as changed against it, even right after Keep.
+        var service = NewService();
+        _dir.Write("App.txt", "one");
+        await SnapshotAsync(service);
+
+        File.Move(_dir.Combine("App.txt"), _dir.Combine("tmp.txt"));
+        File.Move(_dir.Combine("tmp.txt"), _dir.Combine("app.txt"));
+        await SnapshotAsync(service);
+        _dir.Write("app.txt", "two");
+        await SnapshotAsync(service);
+
+        var changes = await service.PreviewChangesSinceTurnCheckpointAsync();
+        Assert.Empty(changes!.Modified);
+        Assert.Empty(changes.Recreated);
+        Assert.Empty(changes.Deleted);
+        Assert.Equal("two", Text(service.GetFileAtTurnCheckpoint(_dir.Combine("app.txt"))));
+    }
+
+    [Fact]
     public async Task Deleting_the_turn_checkpoint_leaves_nothing_to_compare_with()
     {
         var service = NewService();

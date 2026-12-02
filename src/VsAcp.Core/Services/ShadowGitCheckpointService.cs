@@ -243,8 +243,10 @@ public sealed class ShadowGitCheckpointService : ICheckpointService
             var stats = FileStats.Load(StatsPath, _logger);
             var newStats = new FileStats();
 
-            // Track which git-relative paths are still present on disk
-            var presentPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Track which git-relative paths are still present on disk. Ordinal, as git tree paths are: after a
+            // case-only rename (App.csproj -> app.csproj) the old entry must go, or it stays in every later tree and,
+            // since Windows opens it case-insensitively, always differs from the renamed file.
+            var presentPaths = new HashSet<string>(StringComparer.Ordinal);
 
             // Present on disk but not captured in the tree (too large, locked, unreadable). Recorded
             // on the commit so a later restore knows these existed and must not delete them.
